@@ -325,7 +325,7 @@ def test_cache_files_are_private_and_atomic(tmp_path):
         conn = sqlite3.connect(p)
         meta = dict(conn.execute("SELECT k, v FROM meta"))
         conn.close()
-        assert meta["schema"] == "4"
+        assert meta["schema"] == "5"
         assert {"dev", "ino", "size", "mtime_ns", "offset", "prefix_sha256"} <= set(meta)
         assert "records" not in meta
     assert not list(cache_dir.glob("*.tmp*"))
@@ -583,6 +583,62 @@ def test_cached_mid_minute_window_snaps_to_minute_buckets(tmp_path):
     assert comparable(aligned) == comparable(aligned_full)
 
 
+def test_aligned_until_includes_only_events_at_the_boundary(tmp_path):
+    base = make_base(tmp_path)
+    sink = base / "out" / "poc-sink" / "20261219.ndjson"
+    write_ndjson(sink, [
+        event("2026-12-19T12:01:59Z", "fw-edge-01", "syslog", template_id="before"),
+        event("2026-12-19T12:02:00Z", "fw-edge-01", "syslog", template_id="boundary",
+              fg={"type": "traffic", "subtype": "boundary"}),
+        event("2026-12-19T12:02:00.000001Z", "fw-edge-01", "syslog", template_id="after",
+              fg={"type": "traffic", "subtype": "after"}),
+        event("2026-12-19T12:02:30Z", "db-01", "syslog", reason="incident_backfill",
+              incident="INC-1", template_id="after"),
+        summary("2026-12-19T12:01:00Z", "fw-edge-01", "syslog"),
+    ])
+    window = ["--since", "2026-12-19T12:01:00Z", "--until", "2026-12-19T12:02:00Z"]
+    for filters in ([], ["--host", "fw-edge-01"], ["--incident", "INC-1"]):
+        cached = run_stats(base, window + filters + ["--incremental"])
+        exact = run_stats(base, window + filters + ["--no-cache"])
+        assert comparable(cached) == comparable(exact)
+    assert cached["events"]["incident_backfill"] == 0
+    unfiltered = run_stats(base, window + ["--incremental"])
+    assert unfiltered["events"]["forwarded"] == 2
+    assert unfiltered["events"]["last_forwarded"] == "2026-12-19T12:02:00+00:00"
+    assert {row["template_id"] for row in unfiltered["top_templates"]} == {"before", "boundary"}
+
+    append_ndjson(sink, [
+        event("2026-12-19T12:02:00Z", "fw-edge-01", "syslog", template_id="boundary"),
+        event("2026-12-19T12:02:30Z", "fw-edge-01", "syslog", template_id="after"),
+    ])
+    appended = run_stats(base, window + ["--incremental"])
+    assert appended["cache"]["files_appended"] == 1
+    assert comparable(appended) == comparable(run_stats(base, window + ["--no-cache"]))
+    assert appended["events"]["forwarded"] == 3
+    assert comparable(run_stats(base, window + ["--full-recompute"])) == comparable(appended)
+
+
+def test_cached_summary_since_matches_snapped_event_minute(tmp_path):
+    base = make_base(tmp_path)
+    write_ndjson(base / "out" / "poc-sink" / "20261219.ndjson", [
+        event("2026-12-19T12:00:01Z", "fw-edge-01", "syslog"),
+        event("2026-12-19T12:00:45Z", "fw-edge-01", "syslog"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog", count=10, forwarded=2, dropped=8),
+        summary("2026-12-19T12:01:00Z", "db-01", "syslog", count=5, forwarded=0, dropped=5),
+    ])
+    until = ["--until", "2026-12-19T12:02:00Z"]
+    for filters in ([], ["--host", "fw-edge-01"], ["--host", "db-01"]):
+        cached = run_stats(base, ["--since", "2026-12-19T12:00:30Z"] + until + filters)
+        snapped = run_stats(base, ["--since", "2026-12-19T12:00:00Z"] + until + filters + ["--no-cache"])
+        assert comparable(cached) == comparable(snapped)
+    exact = run_stats(base, ["--since", "2026-12-19T12:00:30Z"] + until + ["--no-cache"])
+    cached = run_stats(base, ["--since", "2026-12-19T12:00:30Z"] + until)
+    assert exact["reduction"]["raw_events"] == 5
+    assert cached["reduction"]["raw_events"] == 15
+    assert cached["events"]["summary_records"] == 2
+    assert cached["eps"]["minutes_observed"] == 2
+
+
 def test_incremental_append_upserts_minute_rollups(tmp_path):
     base = make_base(tmp_path)
     sink = base / "out" / "poc-sink" / "20261219.ndjson"
@@ -606,7 +662,7 @@ def test_incremental_append_upserts_minute_rollups(tmp_path):
     assert appended["top_templates"][0]["template_id"] == "tpl-a"
     assert appended["top_templates"][0]["count"] == 3
     import sqlite3
-    cache = next((base / "state" / "stats-cache").glob("20261219*.v4.sqlite"))
+    cache = next((base / "state" / "stats-cache").glob("20261219*.v5.sqlite"))
     conn = sqlite3.connect(cache)
     rows = list(conn.execute("SELECT SUM(cnt) FROM evt_min"))
     tpl = list(conn.execute("SELECT SUM(cnt) FROM tpl_min"))
@@ -640,10 +696,12 @@ def test_prune_removes_legacy_cache_files_only(tmp_path):
     cache_dir.mkdir(parents=True)
     legacy_v2 = cache_dir / "20261219.ndjson.v2.json"
     legacy_v3 = cache_dir / "20261219.ndjson.v3.sqlite"
+    legacy_v4 = cache_dir / "20261219.ndjson.v4.sqlite"
     stale = cache_dir / "gone.ndjson.v4.sqlite"
     unrelated = cache_dir / "notes.txt"
     legacy_v2.write_text("{}\n", encoding="utf-8")
     legacy_v3.write_bytes(b"SQLite format 3\x00")
+    legacy_v4.write_bytes(b"SQLite format 3\x00")
     stale.write_bytes(b"SQLite format 3\x00")
     unrelated.write_text("keep\n", encoding="utf-8")
     counters = base / "state" / "counters.json"
@@ -651,10 +709,11 @@ def test_prune_removes_legacy_cache_files_only(tmp_path):
     run_stats(base, ["--since", "-7d", "--incremental"])
     assert not legacy_v2.exists()
     assert not legacy_v3.exists()
+    assert not legacy_v4.exists()
     assert not stale.exists()
     assert unrelated.read_text() == "keep\n"
     assert counters.read_text() == before
-    assert list(cache_dir.glob("*.v4.sqlite"))
+    assert list(cache_dir.glob("*.v5.sqlite"))
 
 
 def test_stats_timeout_secs_default_and_override(client, admin_headers, api_mod, sink_records, monkeypatch):

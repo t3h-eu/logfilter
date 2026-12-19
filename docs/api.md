@@ -23,7 +23,7 @@
   - Returns EPS metrics (`current`, `avg`, `min`, `p95`, `max`), reduction ratios, window counts, top templates, and breakdowns by host, reason, severity, and source.
   - Incremental sink parsing is enabled by default (`incremental=true`). Pass `incremental=false` or `recompute=full` to rescan every selected file and refresh the on-disk SQLite cache.
   - The `logfilter-stats` subprocess timeout is `stats_timeout_secs` (default 300 s, `LOGFILTER_STATS_TIMEOUT_SECS`).
-  - Cached queries use 1-minute rollup tables. If `since`/`until` fall mid-minute, event counts snap to whole minutes, matching the 60 s EPS windows.
+  - Cached queries use 1-minute rollup tables. If `since`/`until` fall mid-minute, event counts snap to whole minutes, matching the 60 s EPS windows; summaries use the same snapped lower bound. An aligned `until` includes events exactly at that instant.
   - Admin responses include lightweight `cache` metadata (`mode`, `files_reused`, `files_parsed`, `files_appended`). Restricted tenants do not receive `cache` or `sink`.
   - Cached in a bounded LRU (64 entries). Rate-limited per viewer.
 - `GET /api/v1/events?limit=100[&reason=...][&host=...][&q=...][&tenant=...][&source=...]`

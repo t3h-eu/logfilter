@@ -191,4 +191,4 @@ curl -k https://127.0.0.1:8443/health
 logfilter-stats --since -15m
 ```
 
-`logfilter-stats-warm.timer` runs every 5 minutes (`OnBootSec=2min`, `OnUnitActiveSec=5min`) as `User=logfilter` and incrementally digests the last 7 days of sink files into `$LOGFILTER_BASE/state/stats-cache/*.v4.sqlite`. That keeps dashboard `GET /api/v1/stats?since=7d` warm without doing the SQLite build inside the `logfilter-api` cgroup.
+`logfilter-stats-warm.timer` runs every 5 minutes (`OnBootSec=2min`, `OnUnitActiveSec=5min`) as `User=logfilter` and incrementally digests the last 7 days of sink files into `$LOGFILTER_BASE/state/stats-cache/*.v5.sqlite`. That keeps dashboard `GET /api/v1/stats?since=7d` warm without doing the SQLite build inside the `logfilter-api` cgroup.
