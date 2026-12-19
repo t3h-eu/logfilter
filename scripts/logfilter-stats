@@ -36,8 +36,17 @@ DIMS = {"source": ("log", "source"), "host": ("host", "name"), "severity": ("eve
 CACHE_SCHEMA = 3
 CACHE_DIR_MODE, CACHE_FILE_MODE = 0o750, 0o640
 CACHE_ENTRY_RE = re.compile(r"^[^/\\]+\.ndjson(?:\.gz)?\.v\d+\.(?:json|sqlite)$")
-CACHE_TMP_RE = re.compile(r"^[^/\\]+\.ndjson(?:\.gz)?\.v\d+\.(?:json|sqlite)(?:-wal|-shm|-journal)?\.tmp\.\d+$|^[^/\\]+\.ndjson(?:\.gz)?\.v\d+\.sqlite\.tmp\.\d+$")
+CACHE_TMP_RE = re.compile(
+    r"^[^/\\]+\.ndjson(?:\.gz)?\.v\d+\.(?:json|sqlite)\.tmp\.\d+(?:-(?:wal|shm|journal))?$")
 CACHE_SIDE_RE = re.compile(r"^[^/\\]+\.ndjson(?:\.gz)?\.v\d+\.sqlite-(?:wal|shm|journal)$")
+CACHE_SCHEMA_COLS = {
+    "meta": {"k", "v"},
+    "str": {"id", "v"},
+    "tpl": {"id", "tid", "text"},
+    "events": {"t_us", "et_delta", "host", "source", "reason", "incident", "severity", "decision", "template", "fg"},
+    "summaries": {"ws_us", "host", "source", "count", "fwd", "drop_n", "wd", "anom", "score", "wid", "rs"},
+}
+INTERN_CACHE_MAX = 4096
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 INSERT_BATCH = 2000
 NULL_ID = -1
@@ -311,33 +320,57 @@ def init_schema(conn):
     conn.execute("PRAGMA user_version=%d" % CACHE_SCHEMA)
 
 
+def _lru_get(cache, key):
+    if key not in cache:
+        return None
+    cache.move_to_end(key)
+    return cache[key]
+
+
+def _lru_put(cache, key, value):
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > INTERN_CACHE_MAX:
+        cache.popitem(last=False)
+
+
 class StringInterner:
     def __init__(self, conn):
         self.conn = conn
-        self.ids = {row[0]: row[1] for row in conn.execute("SELECT v, id FROM str")}
-        self.tpl = {row[0]: row[1] for row in conn.execute("SELECT tid, id FROM tpl")}
+        self.ids = collections.OrderedDict()
+        self.tpl = collections.OrderedDict()
 
     def intern(self, value):
         if value is None:
             return None
         s = str(value)
-        got = self.ids.get(s)
+        got = _lru_get(self.ids, s)
         if got is not None:
             return got
-        cur = self.conn.execute("INSERT INTO str(v) VALUES (?)", (s,))
-        self.ids[s] = cur.lastrowid
-        return cur.lastrowid
+        row = self.conn.execute("SELECT id FROM str WHERE v=?", (s,)).fetchone()
+        if row:
+            iid = row[0]
+        else:
+            iid = self.conn.execute("INSERT INTO str(v) VALUES (?)", (s,)).lastrowid
+        _lru_put(self.ids, s, iid)
+        return iid
 
     def intern_template(self, tid, text):
         if not tid:
             return None
         key = str(tid)
-        got = self.tpl.get(key)
+        got = _lru_get(self.tpl, key)
         if got is not None:
             return got
-        cur = self.conn.execute("INSERT INTO tpl(tid, text) VALUES (?, ?)", (key, "" if text is None else str(text)))
-        self.tpl[key] = cur.lastrowid
-        return cur.lastrowid
+        row = self.conn.execute("SELECT id FROM tpl WHERE tid=?", (key,)).fetchone()
+        if row:
+            iid = row[0]
+        else:
+            iid = self.conn.execute(
+                "INSERT INTO tpl(tid, text) VALUES (?, ?)",
+                (key, "" if text is None else str(text))).lastrowid
+        _lru_put(self.tpl, key, iid)
+        return iid
 
 
 class SqliteInserter:
@@ -435,7 +468,13 @@ def cache_is_valid(path):
             ver = conn.execute("PRAGMA user_version").fetchone()[0]
             if ver != CACHE_SCHEMA:
                 return False
-            return meta_get(conn) is not None
+            if meta_get(conn) is None:
+                return False
+            for table, cols in CACHE_SCHEMA_COLS.items():
+                have = {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table)}
+                if not cols <= have:
+                    return False
+            return True
         finally:
             conn.close()
     except sqlite3.Error:
@@ -487,13 +526,13 @@ def rebuild_cache(cache_dir, path):
         if not write_meta_after_parse(conn, path, ident, offset):
             raise sqlite3.Error("cache identity changed during parse")
         conn.commit()
-        conn.execute("VACUUM")
     except Exception:
         conn.close()
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        for leftover in (tmp, tmp + "-journal", tmp + "-wal", tmp + "-shm"):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
         raise
     conn.close()
     os.replace(tmp, final)
@@ -620,8 +659,7 @@ def prune_cache(cache_dir, live_names):
         if n in keep:
             continue
         stale_side = CACHE_SIDE_RE.match(n) and n.rsplit("-", 1)[0] not in live_sqlite
-        if (CACHE_TMP_RE.match(n) or CACHE_ENTRY_RE.match(n) or stale_side
-                or n.endswith(".tmp") and ".v" in n):
+        if CACHE_TMP_RE.match(n) or CACHE_ENTRY_RE.match(n) or stale_side:
             try:
                 os.unlink(os.path.join(cache_dir, n))
             except OSError:
@@ -714,6 +752,30 @@ class Accumulator:
         if fg:
             self.subtype[fg] += 1
 
+    def merge(self, other):
+        for d in self.dims:
+            self.by[d].update(other.by[d])
+        self.tpl.update(other.tpl)
+        for tid, text in other.tpl_text.items():
+            self.tpl_text.setdefault(tid, text)
+        self.subtype.update(other.subtype)
+        self.windows.update(other.windows)
+        self.anom.extend(other.anom)
+        self.n_events += other.n_events
+        self.n_summary += other.n_summary
+        self.n_backfill += other.n_backfill
+        self.seen_minutes.update(other.seen_minutes)
+        self.raw_min.update(other.raw_min)
+        self.fwd_min.update(other.fwd_min)
+        self.raw_by_src.update(other.raw_by_src)
+        self.dropped += other.dropped
+        if other.tmin is not None:
+            self.tmin = other.tmin if self.tmin is None or other.tmin < self.tmin else self.tmin
+        if other.tmax is not None:
+            self.tmax = other.tmax if self.tmax is None or other.tmax > self.tmax else self.tmax
+        if other.fmax is not None:
+            self.fmax = other.fmax if self.fmax is None or other.fmax > self.fmax else self.fmax
+
     def add_sqlite(self, cache_path):
         conn = connect_sqlite(cache_path, write=False)
         try:
@@ -722,15 +784,7 @@ class Accumulator:
             conn.close()
 
     def _add_sqlite_conn(self, conn):
-        id_to_str = {row[0]: row[1] for row in conn.execute("SELECT id, v FROM str")}
-        tpl_by_id = {row[0]: (row[1], row[2]) for row in conn.execute("SELECT id, tid, text FROM tpl")}
-
-        def sval(i):
-            if i is None:
-                return None
-            return id_to_str.get(i)
-
-        self._prepare_allow(conn, id_to_str)
+        self._prepare_allow(conn)
         since_us, until_us = self.since_us, self.until_us
         inc_id = None
         if self.incident:
@@ -775,28 +829,25 @@ class Accumulator:
         for d in self.dims:
             col = dim_col[d]
             for rec in conn.execute(
-                    "SELECT %s AS k, COUNT(*) AS n FROM events e WHERE %s AND %s IS NOT NULL GROUP BY %s" % (col, ew, col, col),
+                    "SELECT str.v AS k, COUNT(*) AS n FROM events e JOIN str ON str.id = e.%s "
+                    "WHERE %s AND e.%s IS NOT NULL GROUP BY e.%s" % (col, ew, col, col),
                     event_args):
-                key = sval(rec["k"])
-                if key is not None:
-                    self.by[d][str(key)] += int(rec["n"])
+                if rec["k"] is not None:
+                    self.by[d][str(rec["k"])] += int(rec["n"])
 
         for rec in conn.execute(
-                "SELECT template AS k, COUNT(*) AS n FROM events e WHERE %s AND template IS NOT NULL GROUP BY template" % ew,
+                "SELECT tpl.tid AS tid, tpl.text AS text, COUNT(*) AS n FROM events e "
+                "JOIN tpl ON tpl.id = e.template WHERE %s AND e.template IS NOT NULL GROUP BY e.template" % ew,
                 event_args):
-            info = tpl_by_id.get(rec["k"])
-            if not info:
-                continue
-            tid, text = info
-            self.tpl[tid] += int(rec["n"])
-            self.tpl_text.setdefault(tid, text)
+            self.tpl[rec["tid"]] += int(rec["n"])
+            self.tpl_text.setdefault(rec["tid"], rec["text"])
 
         for rec in conn.execute(
-                "SELECT fg AS k, COUNT(*) AS n FROM events e WHERE %s AND fg IS NOT NULL GROUP BY fg" % ew,
+                "SELECT str.v AS k, COUNT(*) AS n FROM events e JOIN str ON str.id = e.fg "
+                "WHERE %s AND e.fg IS NOT NULL GROUP BY e.fg" % ew,
                 event_args):
-            key = sval(rec["k"])
-            if key:
-                self.subtype[key] += int(rec["n"])
+            if rec["k"]:
+                self.subtype[rec["k"]] += int(rec["n"])
 
         if self.incident:
             return
@@ -834,31 +885,35 @@ class Accumulator:
             self.fwd_min[mk] += int(rec[2] or 0)
 
         for rec in conn.execute(
-                "SELECT source AS k, COALESCE(SUM(count), 0) AS n FROM summaries s WHERE %s GROUP BY source" % sw,
+                "SELECT str.v AS k, COALESCE(SUM(s.count), 0) AS n FROM summaries s "
+                "LEFT JOIN str ON str.id = s.source WHERE %s GROUP BY s.source" % sw,
                 sum_args):
-            self.raw_by_src[str(sval(rec["k"]))] += int(rec["n"] or 0)
+            self.raw_by_src[str(rec["k"])] += int(rec["n"] or 0)
 
         for rec in conn.execute(
-                "SELECT wd AS k, COUNT(*) AS n FROM summaries s WHERE %s GROUP BY wd" % sw, sum_args):
-            self.windows[sval(rec["k"]) if rec["k"] is not None else "?"] += int(rec["n"])
+                "SELECT str.v AS k, COUNT(*) AS n FROM summaries s LEFT JOIN str ON str.id = s.wd "
+                "WHERE %s GROUP BY s.wd" % sw, sum_args):
+            self.windows[rec["k"] if rec["k"] is not None else "?"] += int(rec["n"])
 
         for rec in conn.execute(
-                "SELECT score, wid, count, fwd, rs FROM summaries s WHERE %s AND anom = 1" % sw, sum_args):
-            self.anom.append((rec["score"] if rec["score"] is not None else 0, sval(rec["wid"]),
-                              int(rec["count"] or 0), rec["fwd"] or 0, sval(rec["rs"]) or ""))
+                "SELECT s.score AS score, wid.v AS wid, s.count AS count, s.fwd AS fwd, rs.v AS rs "
+                "FROM summaries s LEFT JOIN str wid ON wid.id = s.wid LEFT JOIN str rs ON rs.id = s.rs "
+                "WHERE %s AND s.anom = 1" % sw, sum_args):
+            self.anom.append((rec["score"] if rec["score"] is not None else 0, rec["wid"],
+                              int(rec["count"] or 0), rec["fwd"] or 0, rec["rs"] or ""))
 
-    def _prepare_allow(self, conn, id_to_str):
+    def _prepare_allow(self, conn):
         self._filtered = False
         # Detect whether any host/source pair would be rejected; unfiltered queries skip the temp table.
-        pairs = set()
+        pairs = {}
         for table in ("events", "summaries"):
-            for row in conn.execute("SELECT DISTINCT host, source FROM %s" % table):
-                pairs.add((row[0], row[1]))
+            for row in conn.execute(
+                    "SELECT DISTINCT t.host AS host_id, h.v AS host, t.source AS source_id, s.v AS source "
+                    "FROM %s t LEFT JOIN str h ON h.id = t.host LEFT JOIN str s ON s.id = t.source" % table):
+                pairs[(row["host_id"], row["source_id"])] = (row["host"], row["source"])
         allowed = []
         rejected = False
-        for host_id, src_id in pairs:
-            host = id_to_str.get(host_id) if host_id is not None else None
-            source = id_to_str.get(src_id) if src_id is not None else None
+        for (host_id, src_id), (host, source) in pairs.items():
             if self.ok(host, source):
                 allowed.append((NULL_ID if host_id is None else host_id, NULL_ID if src_id is None else src_id))
             else:
@@ -994,11 +1049,22 @@ def main():
                     p, cache_dir if (use_cache or write_cache) else None,
                     use_cache, write_cache and cache_stats["writable"], cache_stats)
             if cache_path and cache_is_valid(cache_path) and not a.no_cache:
+                file_acc = Accumulator(since, until, dims, a.incident, ok)
                 try:
-                    acc.add_sqlite(cache_path)
+                    file_acc.add_sqlite(cache_path)
+                    acc.merge(file_acc)
                     continue
                 except sqlite3.Error:
                     cache_path = None
+                    if write_cache and cache_stats["writable"]:
+                        try:
+                            rebuild_cache(cache_dir, p)
+                            file_acc = Accumulator(since, until, dims, a.incident, ok)
+                            file_acc.add_sqlite(os.path.join(cache_dir, cache_name(p)))
+                            acc.merge(file_acc)
+                            continue
+                        except (OSError, sqlite3.Error):
+                            cache_path = None
             if p.endswith(".gz"):
                 parse_gzip(p, acc.add_record)
             else:
@@ -1007,6 +1073,8 @@ def main():
     if write_cache:
         cache_stats["writable"] = ensure_cache_dir(cache_dir)
         if cache_stats["writable"]:
+            # Keep SQLite scratch files off a small /tmp tmpfs (Docker API uses 64 MiB).
+            os.environ["SQLITE_TMPDIR"] = cache_dir
             with CacheLock(cache_dir):
                 load_all()
                 prune_cache(cache_dir, live)

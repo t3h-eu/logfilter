@@ -98,6 +98,24 @@ def run_stats(base, extra=None, env=None):
     return json.loads(out)
 
 
+def run_stats_rss(base, extra=None):
+    """Run logfilter-stats and return (json, peak RSS KiB) for that child only."""
+    cmd = STATS + ["--base", str(base), "--json", "--top", "15"] + (extra or [])
+    wrapper = (
+        "import json,resource,subprocess,sys\n"
+        "p=subprocess.run(json.loads(sys.argv[1]),capture_output=True,text=True)\n"
+        "rss=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+        "sys.stdout.write(p.stdout)\n"
+        "sys.stderr.write(str(rss))\n"
+        "sys.exit(p.returncode)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", wrapper, json.dumps(cmd)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
+    return json.loads(proc.stdout), int(proc.stderr.strip() or "0")
+
+
 def comparable(data):
     return {k: data.get(k) for k in COMPARE_KEYS}
 
@@ -311,6 +329,7 @@ def test_cache_files_are_private_and_atomic(tmp_path):
         assert {"dev", "ino", "size", "mtime_ns", "offset", "prefix_sha256"} <= set(meta)
         assert "records" not in meta
     assert not list(cache_dir.glob("*.tmp*"))
+    assert not list(cache_dir.glob("*-journal"))
     # Compact cache must not persist a per-record JSON blob.
     assert not list(cache_dir.glob("*.json"))
 
@@ -360,9 +379,12 @@ def test_prune_does_not_delete_unrelated_state_files(tmp_path):
     index = base / "state" / "raw-index.json"
     index.write_text('{"files":[]}\n', encoding="utf-8")
     before = counters.read_text()
+    unrelated_tmp = base / "state" / "settings.v1.tmp"
+    unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
     run_stats(base, ["--since", "-7d", "--incremental", "--cache-dir", str(base / "state")])
     assert counters.read_text() == before
     assert index.read_text() == '{"files":[]}\n'
+    assert unrelated_tmp.read_text() == "keep-me\n"
     assert (base / "state" / "jobs").exists() or True
 
 
@@ -447,8 +469,6 @@ def _dir_size(path: Path) -> int:
 
 def test_high_cardinality_cache_stays_compact_and_low_memory(tmp_path):
     """100k+ events and thousands of templates must not recreate the JSON-cache OOM."""
-    import resource
-
     base = make_base(tmp_path)
     sink = base / "out" / "poc-sink" / "20261219.ndjson"
     n_events = 100_000
@@ -466,11 +486,7 @@ def test_high_cardinality_cache_stays_compact_and_low_memory(tmp_path):
             if i % 200 == 0:
                 f.write(json.dumps(summary(ts[:19] + "Z", host, "syslog"), separators=(",", ":")) + "\n")
 
-    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    inc = run_stats(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--incremental"])
-    after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    # Linux ru_maxrss is kilobytes.
-    peak_kb = after if after >= before else after
+    inc, peak_kb = run_stats_rss(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--incremental"])
     cache_dir = base / "state" / "stats-cache"
     cache_bytes = _dir_size(cache_dir)
     assert inc["events"]["forwarded"] == n_events
@@ -480,11 +496,10 @@ def test_high_cardinality_cache_stays_compact_and_low_memory(tmp_path):
     sqlite_files = list(cache_dir.glob("*.sqlite"))
     assert sqlite_files
     # Cached query path must stay well below the production 984 MB JSON parse peak.
-    reused = run_stats(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--incremental"])
-    after_reuse = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    reused, reuse_kb = run_stats_rss(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--incremental"])
     assert reused["cache"]["files_reused"] == 1
     assert comparable(reused) == comparable(inc)
-    assert after_reuse < 100 * 1024, after_reuse
+    assert reuse_kb < 100 * 1024, reuse_kb
 
     full = run_stats(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--no-cache"])
     assert comparable(full) == comparable(inc)
@@ -524,3 +539,25 @@ def test_truncated_file_and_tenant_isolation_with_compact_cache(tmp_path):
     recomputed = run_stats(base, ["--since", "-7d", "--full-recompute"])
     assert recomputed["cache"]["mode"] == "full"
     assert comparable(recomputed) == comparable(full)
+
+
+def test_incomplete_sqlite_schema_does_not_double_count(tmp_path):
+    base = make_base(tmp_path)
+    write_ndjson(base / "out" / "poc-sink" / "20261219.ndjson", [
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-01", "syslog",
+              fg={"type": "traffic", "subtype": "forward"}),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog"),
+    ])
+    first = run_stats(base, ["--since", "-7d", "--incremental"])
+    cache_dir = base / "state" / "stats-cache"
+    target = next(cache_dir.glob("20261219*.sqlite"))
+    import sqlite3
+    conn = sqlite3.connect(target)
+    conn.execute("ALTER TABLE events DROP COLUMN fg")
+    conn.commit()
+    conn.close()
+    recovered = run_stats(base, ["--since", "-7d", "--incremental"])
+    full = run_stats(base, ["--since", "-7d", "--no-cache"])
+    assert comparable(recovered) == comparable(full)
+    assert recovered["events"]["forwarded"] == first["events"]["forwarded"] == 1
+    assert recovered["breakdown"]["host"].get("fw-edge-01") == 1
