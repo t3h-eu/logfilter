@@ -24,9 +24,11 @@ RUN chmod 0755 /usr/local/sbin/logfilter-* \
        /srv/logfilter/out/ready/incidents /srv/logfilter/out/spool/incidents \
        /srv/logfilter/replay /srv/logfilter/state/jobs \
        /srv/logfilter/in/done /srv/logfilter/in/incoming /srv/logfilter/in/json \
-       /etc/logfilter/tls \
-    && chown -R logfilter:logfilter /srv/logfilter /opt/logfilter /etc/logfilter \
-    && chmod 0750 /opt/logfilter /etc/logfilter
+       /etc/logfilter/tls /var/lib/logfilter \
+    && chown -R logfilter:logfilter /srv/logfilter /var/lib/logfilter \
+    && chown -R root:logfilter /opt/logfilter /etc/logfilter \
+    && find /opt/logfilter /etc/logfilter -type d -exec chmod 0750 {} + \
+    && find /opt/logfilter /etc/logfilter -type f -exec chmod 0640 {} +
 
 USER logfilter
 EXPOSE 8443 9600
