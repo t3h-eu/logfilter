@@ -639,6 +639,45 @@ def test_cached_summary_since_matches_snapped_event_minute(tmp_path):
     assert cached["eps"]["minutes_observed"] == 2
 
 
+def test_cache_fallback_uses_same_minute_window_as_sqlite(tmp_path):
+    base = make_base(tmp_path)
+    write_ndjson(base / "out" / "poc-sink" / "20261219.ndjson", [
+        event("2026-12-19T12:00:01Z", "fw-edge-01", "syslog", template_id="early"),
+        event("2026-12-19T12:00:45Z", "fw-edge-01", "syslog", template_id="mid"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog", count=10, forwarded=2, dropped=8),
+        event("2026-12-19T12:01:10Z", "fw-edge-01", "syslog", template_id="later"),
+        summary("2026-12-19T12:01:00Z", "fw-edge-01", "syslog", count=5, forwarded=1, dropped=4),
+        event("2026-12-19T12:02:00Z", "fw-edge-01", "syslog", template_id="boundary"),
+        event("2026-12-19T12:02:00.000001Z", "fw-edge-01", "syslog", template_id="after"),
+        event("2026-12-19T12:02:30Z", "db-01", "syslog", template_id="after-db"),
+    ])
+    mid = ["--since", "2026-12-19T12:00:30Z", "--until", "2026-12-19T12:01:10Z"]
+    aligned = ["--since", "2026-12-19T12:00:30Z", "--until", "2026-12-19T12:02:00Z"]
+    cached_mid = run_stats(base, mid + ["--incremental"])
+    cached_aligned = run_stats(base, aligned + ["--incremental"])
+    cache_dir = base / "state" / "stats-cache"
+    os.chmod(cache_dir, 0o555)
+    try:
+        fallback_mid = run_stats(base, mid + ["--incremental"])
+        fallback_aligned = run_stats(base, aligned + ["--incremental"])
+    finally:
+        os.chmod(cache_dir, 0o755)
+    exact_mid = run_stats(base, mid + ["--no-cache"])
+    exact_aligned = run_stats(base, aligned + ["--no-cache"])
+    assert comparable(fallback_mid) == comparable(cached_mid)
+    assert comparable(fallback_aligned) == comparable(cached_aligned)
+    assert fallback_mid["events"]["forwarded"] == 3
+    assert fallback_mid["reduction"]["raw_events"] == 15
+    assert exact_mid["events"]["forwarded"] == 2
+    assert exact_mid["reduction"]["raw_events"] == 5
+    assert fallback_aligned["events"]["forwarded"] == 4
+    assert {row["template_id"] for row in fallback_aligned["top_templates"]} == {
+        "early", "mid", "later", "boundary"}
+    assert exact_aligned["events"]["forwarded"] == 3
+    assert "early" not in {row["template_id"] for row in exact_aligned["top_templates"]}
+    assert "after" not in {row["template_id"] for row in fallback_aligned["top_templates"]}
+
+
 def test_incremental_append_upserts_minute_rollups(tmp_path):
     base = make_base(tmp_path)
     sink = base / "out" / "poc-sink" / "20261219.ndjson"

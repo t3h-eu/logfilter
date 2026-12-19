@@ -783,8 +783,9 @@ def select_files(base, since, until):
 
 
 class Accumulator:
-    def __init__(self, since, until, dims, incident, ok):
+    def __init__(self, since, until, dims, incident, ok, snap_minutes=False):
         self.since, self.until, self.dims, self.incident, self.ok = since, until, dims, incident, ok
+        self.snap_minutes = bool(snap_minutes)
         self.by = {d: collections.Counter() for d in dims}
         self.tpl, self.tpl_text = collections.Counter(), {}
         self.subtype = collections.Counter()
@@ -799,6 +800,23 @@ class Accumulator:
         self.size = 0
         self.n_files = 0
         self.since_us, self.until_us = to_us(since), to_us(until)
+        self.since_bound_us = (self.since_us // US_PER_MIN * US_PER_MIN) if self.snap_minutes else self.since_us
+
+    def _summary_in_window(self, ws):
+        ws_us = to_us(ws)
+        return ws_us is not None and ws_us >= self.since_bound_us and ws_us < self.until_us
+
+    def _event_in_window(self, t):
+        t_us = to_us(t)
+        if t_us is None:
+            return False
+        if not self.snap_minutes:
+            return self.since_us <= t_us <= self.until_us
+        minute = t_us // US_PER_MIN
+        after_start = int(t_us % US_PER_MIN != 0)
+        until_min = self.until_us // US_PER_MIN
+        until_after = int(self.until_us % US_PER_MIN != 0)
+        return minute >= (self.since_us // US_PER_MIN) and (minute, after_start) <= (until_min, until_after)
 
     def add_file_meta(self, path):
         self.n_files += 1
@@ -810,7 +828,7 @@ class Accumulator:
         host, source = rec.get("h"), rec.get("src")
         if rec.get("k") == "s":
             ws = ptime(rec.get("ws"))
-            if ws is None or ws < self.since or ws >= self.until or self.incident:
+            if ws is None or not self._summary_in_window(ws) or self.incident:
                 return
             mk = ws.strftime("%Y-%m-%dT%H:%M")
             self.seen_minutes.add(mk)
@@ -828,7 +846,7 @@ class Accumulator:
                                   rec.get("fwd") or 0, rec.get("rs") or ""))
             return
         t = ptime(rec.get("fa") or rec.get("ts"))
-        if t is None or t < self.since or t > self.until:
+        if t is None or not self._event_in_window(t):
             return
         if self.incident and rec.get("inc") != self.incident:
             return
@@ -1150,7 +1168,8 @@ def main():
         live = [os.path.basename(p) for p in glob.glob(os.path.join(a.base, "out/poc-sink/*.ndjson*"))]
     except OSError:
         live = [os.path.basename(p) for p in files]
-    acc = Accumulator(since, until, dims, a.incident, ok)
+    snap_minutes = not a.no_cache
+    acc = Accumulator(since, until, dims, a.incident, ok, snap_minutes=snap_minutes)
 
     def load_all():
         for p in files:
@@ -1161,7 +1180,7 @@ def main():
                     p, cache_dir if (use_cache or write_cache) else None,
                     use_cache, write_cache and cache_stats["writable"], cache_stats)
             if cache_path and cache_is_valid(cache_path) and not a.no_cache:
-                file_acc = Accumulator(since, until, dims, a.incident, ok)
+                file_acc = Accumulator(since, until, dims, a.incident, ok, snap_minutes=snap_minutes)
                 try:
                     file_acc.add_sqlite(cache_path)
                     acc.merge(file_acc)
@@ -1171,7 +1190,7 @@ def main():
                     if write_cache and cache_stats["writable"]:
                         try:
                             rebuild_cache(cache_dir, p)
-                            file_acc = Accumulator(since, until, dims, a.incident, ok)
+                            file_acc = Accumulator(since, until, dims, a.incident, ok, snap_minutes=snap_minutes)
                             file_acc.add_sqlite(os.path.join(cache_dir, cache_name(p)))
                             acc.merge(file_acc)
                             continue
