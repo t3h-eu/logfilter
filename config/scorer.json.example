@@ -13,5 +13,7 @@
   "syslog_target": ["127.0.0.1", 1514],
   "spool": true,
   "spool_prefix": "logfilter",
-  "sd_id": "logfilter@32473"
+  "sd_id": "logfilter@32473",
+  "max_ingest_bytes": 16777216,
+  "max_baseline_keys": 4096
 }

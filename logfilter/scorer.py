@@ -29,6 +29,7 @@ DEFAULTS = {
     "z_threshold": 4.0, "template_min_count": 20, "new_template_min_count": 5,
     "max_buffer_per_window": 50000, "max_forward_per_window": 20000,
     "silence_keys_hours": 24, "max_templates_per_key": 500,
+    "max_ingest_bytes": 16 * 1024 * 1024, "max_baseline_keys": 4096,
     "syslog_target": ["127.0.0.1", 1514], "spool": True, "spool_prefix": "logfilter", "sd_id": "logfilter@32473",
     "critical_severities": ["emerg", "emergency", "alert", "crit", "critical", "err", "error"],
     "allow_fg_types": ["utm"], "allow_fg_subtypes": ["vpn", "system", "ha"],
@@ -97,6 +98,14 @@ def append_lines(path, records):
         os.close(fd)
 
 
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def sanitize_syslog_text(v):
+    """Strip CR/LF and other control characters so RFC 5424 records cannot be split or injected."""
+    return _CTRL.sub(" ", str(v if v is not None else ""))
+
+
 def g(ev, *path, default=None):
     for p in path:
         if not isinstance(ev, dict):
@@ -114,7 +123,8 @@ class Syslog:
 
     @staticmethod
     def sd(v):
-        return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("]", "\\]")
+        s = sanitize_syslog_text(v)
+        return s.replace("\\", "\\\\").replace('"', '\\"').replace("]", "\\]")
 
     def send(self, lines):
         if not lines or not self.addr[0]:
@@ -143,8 +153,10 @@ class Syslog:
                                  lf.get("reason", ""), lf.get("template_id", "")))
         host = re.sub(r"[^!-~]", "_", str(g(rec, "host", "name", default="-")))[:255] or "-"
         msg = rec.get("message", "") if msgid != "summary" else json.dumps(lf.get("features", {}), separators=(",", ":"))
-        msg = str(msg).replace("\n", " ")
-        return "<%d>1 %s %s logfilter - %s %s %s\n" % (pri, rec.get("@timestamp") or iso(utcnow()), host, msgid, sd, msg)
+        msg = sanitize_syslog_text(msg)
+        ts = sanitize_syslog_text(rec.get("@timestamp") or iso(utcnow()))
+        msgid = sanitize_syslog_text(msgid) or "-"
+        return "<%d>1 %s %s logfilter - %s %s %s\n" % (pri, ts, host, msgid, sd, msg)
 
 
 # ---------------------------------------------------------------- counters
@@ -231,8 +243,29 @@ class Scorer:
             except (OSError, ValueError):
                 self.baseline = {}
         self.windows = {}
+        self.key_lru = collections.OrderedDict()
+        for bkey, meta in self.baseline.items():
+            src, _, host = bkey.partition("|")
+            self.key_lru[(src, host)] = meta.get("last_seen", 0)
+        self._evict_keys()
         self.syslog = Syslog(*(CFG["syslog_target"] or (None, 0)))
         self.last_window = None
+
+    def _evict_keys(self):
+        cap = int(CFG.get("max_baseline_keys", 4096))
+        while len(self.key_lru) > cap:
+            (src, host), _ = self.key_lru.popitem(last=False)
+            self.baseline.pop("%s|%s" % (src, host), None)
+            for wk in [k for k in self.windows if k[1] == src and k[2] == host]:
+                self.windows.pop(wk, None)
+
+    def touch_key(self, source, host):
+        k = (source, host)
+        if k in self.key_lru:
+            self.key_lru.move_to_end(k)
+        else:
+            self.key_lru[k] = time.time()
+            self._evict_keys()
 
     # ------------------------------------------------------------ ingest
     def classify(self, ev):
@@ -263,6 +296,7 @@ class Scorer:
                     continue
                 source = str(g(ev, "log", "source", default="unknown"))
                 host = str(g(ev, "host", "name", default="unknown"))
+                self.touch_key(source, host)
                 key = (start, source, host)
                 w = self.windows.get(key)
                 if w is None:
@@ -348,6 +382,7 @@ class Scorer:
     def close(self, w, silent=False):
         a_norm, a_anom = CFG["alpha"], CFG["alpha_anomalous"]
         bkey = "%s|%s" % (w.source, w.host)
+        self.touch_key(w.source, w.host)
         b = self.baseline.setdefault(bkey, {"n": 0, "count": [0.0, 0.0], "srcip": [0.0, 0.0],
                                             "dstip": [0.0, 0.0], "dstport": [0.0, 0.0], "tpl": {}})
         warm = b["n"] >= CFG["warmup_windows"]
@@ -490,7 +525,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/ingest":
             return self.reply(404, {"error": "not found"})
-        n = int(self.headers.get("Content-Length", "0"))
+        try:
+            n = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            return self.reply(400, {"error": "bad content-length"})
+        cap = int(CFG.get("max_ingest_bytes", 16 * 1024 * 1024))
+        if n < 0 or n > cap:
+            return self.reply(413, {"error": "payload too large"})
         raw = self.rfile.read(n)
         try:
             data = json.loads(raw)

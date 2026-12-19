@@ -1,17 +1,18 @@
 # REST API & SSE Reference
 
-`logfilter-api` listens on port `8443` (HTTPS when TLS certs are configured, HTTP otherwise). OpenAPI/Swagger docs are disabled by default (`docs_url=None`).
+`logfilter-api` listens on port `8443` (HTTPS when TLS certs are configured, HTTP otherwise). OpenAPI/Swagger docs are disabled by default (`docs_url=None`). When native TLS is enabled, responses include `Strict-Transport-Security`.
 
 ## Authentication
 
-- **Dashboard & read endpoints:** Trusted proxy user header (`X-Remote-User`), `Authorization: Bearer <token>`, or client IP listed in `open_read_from`.
+- **Dashboard & read endpoints:** Trusted proxy user header (`X-Remote-User`) plus required `X-Logfilter-Proxy-Key`, `Authorization: Bearer <token>`, or client IP listed in `open_read_from`.
 - **Incident backfill endpoints:** Always require `Authorization: Bearer <token>` with `preview` (dry-run) or `send` (live run) scope and a tenant with `allow_backfill: true`.
+- **Job / incident GET:** The caller must own the job, share the job tenant, or belong to an admin tenant.
 
 ## Endpoints
 
 ### Health
 - `GET /health` and `GET /api/v1/health`
-  - Returns `{"status": "ok", ...}` (minimal `{"status": "ok"}` when called through a trusted reverse proxy).
+  - Unauthenticated liveness probe. Always returns `{"status":"ok"}` and does not open archive SSH connections.
 
 ### Dashboard & Multi-Tenant Read API
 - `GET /` — Lightweight SIEM single-page web UI (with strict per-load CSP hashes).
@@ -20,6 +21,7 @@
 - `GET /api/v1/stats?since=1h[&tenant=...][&source=...]`
   - `since`: `15m`, `1h`, `6h`, `24h`, or `7d`.
   - Returns EPS metrics (`current`, `avg`, `min`, `p95`, `max`), reduction ratios, window counts, top templates, and breakdowns by host, reason, severity, and source.
+  - Cached in a bounded LRU (64 entries). Rate-limited per viewer.
 - `GET /api/v1/events?limit=100[&reason=...][&host=...][&q=...][&tenant=...][&source=...]`
   - Scans recent sink files (newest first) and returns matching events with full raw JSON payload.
   - `reason`: `critical`, `anomaly`, `allowlist`, `summary`, or `incident_backfill`.
@@ -38,10 +40,11 @@
 ### Incident Backfill API
 - `POST /api/v1/incidents/{incident_id}/backfill`
   - Starts a backfill job from the remote raw-log archive.
-  - Guardrails: max window `7` days, `dry_run: true` preview mandatory for windows > 1 hour (matched by query hash), `confirm: true` required for live runs, 1 active job at a time, 10 requests/min/token, full JSONL audit trail in `/srv/logfilter/audit/`.
-- `GET /api/v1/jobs/{job_id}` — Job status, matched/sent counts, sample lines (for previews), and output paths.
-- `POST /api/v1/jobs/{job_id}/cancel` — Cancels a queued or running backfill job.
-- `GET /api/v1/incidents/{incident_id}` — Lists all jobs and generated output files for an incident.
+  - `incident_id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+  - Guardrails: max window `7` days, `dry_run: true` preview mandatory for windows > 1 hour (matched by query hash), `confirm: true` required for live runs, 1 active job at a time, 10 requests/min/token, RE2/timeout-safe `filter.regex`, overall job timeout, full JSONL audit trail in `/srv/logfilter/audit/`.
+- `GET /api/v1/jobs/{job_id}` — Job status, matched/sent counts, sample lines (for previews), and output paths. Ownership/tenant checked.
+- `DELETE /api/v1/jobs/{job_id}` — Cancels a queued or running backfill job.
+- `GET /api/v1/incidents/{incident_id}` — Lists jobs and generated output files visible to the caller.
 
 ## Example `curl` Commands
 
@@ -56,8 +59,7 @@ curl -s -H "Authorization: Bearer $LOGFILTER_TOKEN"   "https://logfilter.example
 curl -s -X POST -H "Authorization: Bearer $LOGFILTER_TOKEN"   -H "Content-Type: application/json"   -d '{
     "from": "2026-12-18T10:00:00Z",
     "to": "2026-12-18T12:00:00Z",
-    "hosts": ["fw-edge-01"],
-    "contains": "192.0.2.55",
+    "filter": {"host": ["fw-edge-01"], "contains": "192.0.2.55"},
     "dry_run": true
   }'   "https://logfilter.example.com:8443/api/v1/incidents/INC-2026-001/backfill" | jq .
 ```

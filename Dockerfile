@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -12,8 +12,8 @@ RUN apt-get update \
 
 WORKDIR /opt/logfilter
 
-COPY requirements.txt /opt/logfilter/
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.lock /opt/logfilter/
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY logfilter/ /opt/logfilter/logfilter/
 COPY scripts/ /usr/local/sbin/
@@ -25,7 +25,8 @@ RUN chmod 0755 /usr/local/sbin/logfilter-* \
        /srv/logfilter/replay /srv/logfilter/state/jobs \
        /srv/logfilter/in/done /srv/logfilter/in/incoming /srv/logfilter/in/json \
        /etc/logfilter/tls \
-    && chown -R logfilter:logfilter /srv/logfilter /opt/logfilter /etc/logfilter
+    && chown -R logfilter:logfilter /srv/logfilter /opt/logfilter /etc/logfilter \
+    && chmod 0750 /opt/logfilter /etc/logfilter
 
 USER logfilter
 EXPOSE 8443 9600

@@ -43,12 +43,10 @@ sudo chown -R logfilter:logfilter /srv/logfilter
 sudo chmod 2750 /srv/logfilter /srv/logfilter/{audit,features,models,out,out/*,replay,state,state/jobs}
 sudo chmod 2770 /srv/logfilter/in /srv/logfilter/in/{done,incoming,json}
 
-# Configuration directories
+# Configuration directories (root-owned, group-readable by logfilter)
 sudo mkdir -p /etc/logfilter/tls /opt/logfilter
-sudo chown root:root /etc/logfilter
-sudo chown root:logfilter /etc/logfilter/tls
-sudo chmod 0755 /etc/logfilter
-sudo chmod 0750 /etc/logfilter/tls
+sudo chown root:logfilter /opt/logfilter /etc/logfilter /etc/logfilter/tls
+sudo chmod 0750 /opt/logfilter /etc/logfilter /etc/logfilter/tls
 ```
 
 ## 3. Install Application & Python Virtual Environment
@@ -57,11 +55,12 @@ sudo chmod 0750 /etc/logfilter/tls
 sudo git clone https://github.com/t3h-eu/logfilter.git /opt/logfilter/src
 sudo cp -r /opt/logfilter/src/logfilter /opt/logfilter/logfilter
 sudo cp /opt/logfilter/src/requirements.txt /opt/logfilter/requirements.txt
+sudo cp /opt/logfilter/src/requirements.lock /opt/logfilter/requirements.lock
 
 # Create Python venv and install API dependencies
 sudo python3 -m venv /opt/logfilter/venv
 sudo /opt/logfilter/venv/bin/pip install --upgrade pip
-sudo /opt/logfilter/venv/bin/pip install -r /opt/logfilter/requirements.txt
+sudo /opt/logfilter/venv/bin/pip install --require-hashes -r /opt/logfilter/requirements.lock
 
 # Install CLI & maintenance scripts
 sudo install -m 0755 /opt/logfilter/src/scripts/logfilter-stats /usr/local/bin/logfilter-stats
@@ -81,8 +80,10 @@ sudo cp /opt/logfilter/src/config/api.json.example /etc/logfilter/api.json
 sudo cp /opt/logfilter/src/config/api_tokens.json.example /etc/logfilter/api_tokens.json
 sudo cp /opt/logfilter/src/config/tenants.json.example /etc/logfilter/tenants.json
 
-sudo chown root:logfilter /etc/logfilter/{api_tokens.json,tenants.json}
-sudo chmod 0640 /etc/logfilter/{api_tokens.json,tenants.json}
+sudo chown logfilter:logfilter /etc/logfilter/api_tokens.json
+sudo chown root:logfilter /etc/logfilter/tenants.json
+sudo chmod 0600 /etc/logfilter/api_tokens.json
+sudo chmod 0640 /etc/logfilter/tenants.json
 ```
 
 Validate the Vector pipeline:
@@ -94,8 +95,9 @@ sudo vector validate --no-environment /etc/vector/vector.yaml
 If you want native HTTPS on port `8443` (recommended even behind a reverse proxy):
 ```bash
 sudo openssl req -x509 -newkey rsa:2048 -nodes -days 365   -keyout /etc/logfilter/tls/logfilter.key   -out /etc/logfilter/tls/logfilter.crt   -subj "/CN=logfilter.example.local"
-sudo chown root:logfilter /etc/logfilter/tls/logfilter.{crt,key}
-sudo chmod 0640 /etc/logfilter/tls/logfilter.key
+sudo chown root:logfilter /etc/logfilter/tls/logfilter.crt
+sudo chown logfilter:logfilter /etc/logfilter/tls/logfilter.key
+sudo chmod 0600 /etc/logfilter/tls/logfilter.key
 sudo chmod 0644 /etc/logfilter/tls/logfilter.crt
 ```
 *(If you prefer plain HTTP behind a reverse proxy, set `"tls_cert": ""` and `"tls_key": ""` in `/etc/logfilter/api.json`.)*
@@ -127,7 +129,7 @@ sudo systemctl enable --now   logfilter-handoff.timer   logfilter-json-intake.ti
 
 ## 6. Reverse Proxy (Nginx) for Multi-Tenant & Live SSE Heatmap
 
-When exposing `logfilter-api` through Nginx (or Nginx Proxy Manager), **disable proxy buffering** on the SSE heatmap endpoint and pass the authenticated username + shared proxy key:
+When exposing `logfilter-api` through Nginx (or Nginx Proxy Manager), **disable proxy buffering** on the SSE heatmap endpoint and pass the authenticated username + shared proxy key. Set `proxy_key_sha256` in `tenants.json` to the SHA-256 hex digest of that key (`printf '%s' "$KEY" | sha256sum`). Strip untrusted identity headers such as `X-Forwarded-User`:
 
 ```nginx
 location /api/v1/heatmap/stream {
@@ -138,6 +140,7 @@ location /api/v1/heatmap/stream {
     proxy_cache off;
     proxy_read_timeout 3600s;
     proxy_set_header X-Remote-User $remote_user;
+    proxy_set_header X-Forwarded-User "";
     proxy_set_header X-Logfilter-Proxy-Key "YOUR_SHARED_PROXY_KEY";
 }
 
@@ -145,6 +148,7 @@ location / {
     proxy_pass https://192.0.2.10:8443;
     proxy_set_header Host $host;
     proxy_set_header X-Remote-User $remote_user;
+    proxy_set_header X-Forwarded-User "";
     proxy_set_header X-Logfilter-Proxy-Key "YOUR_SHARED_PROXY_KEY";
 }
 ```
@@ -160,7 +164,8 @@ sudo install -m 0755 scripts/logfilter-export /usr/local/sbin/logfilter-export
 Generate a dedicated Ed25519 key on the LogFilter host:
 ```bash
 sudo -u logfilter ssh-keygen -t ed25519 -N "" -f /etc/logfilter/logread_ed25519
-sudo chmod 0640 /etc/logfilter/logread_ed25519
+sudo chown logfilter:logfilter /etc/logfilter/logread_ed25519
+sudo chmod 0600 /etc/logfilter/logread_ed25519
 sudo ssh-keyscan -H 192.0.2.20 | sudo tee /etc/logfilter/known_hosts >/dev/null
 ```
 
@@ -174,7 +179,7 @@ Then set `archive_ssh_host` in `/etc/logfilter/api.json`, restart `logfilter-api
 ## 8. Firewall & Verification
 
 Allow only the ports you need:
-- `5514/tcp` from syslog senders / central rsyslog archive host.
+- `5514/tcp` from syslog senders / central rsyslog archive host only. Firewall this port; do not expose it publicly.
 - `8443/tcp` from your reverse proxy and/or trusted admin subnets.
 - Keep `9600/tcp` and `9598/tcp` bound to `127.0.0.1`.
 
