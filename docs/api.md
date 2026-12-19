@@ -18,9 +18,11 @@
 - `GET /` — Lightweight SIEM single-page web UI (with strict per-load CSP hashes).
 - `GET /favicon.svg` — Shield + pulse SVG icon.
 - `GET /api/v1/whoami` — Returns current viewer identity, tenant label, permissions, and available tenant list (for admins).
-- `GET /api/v1/stats?since=1h[&tenant=...][&source=...]`
+- `GET /api/v1/stats?since=1h[&tenant=...][&source=...][&incremental=true|false][&recompute=full]`
   - `since`: `15m`, `1h`, `6h`, `24h`, or `7d`.
   - Returns EPS metrics (`current`, `avg`, `min`, `p95`, `max`), reduction ratios, window counts, top templates, and breakdowns by host, reason, severity, and source.
+  - Incremental sink parsing is enabled by default (`incremental=true`). Pass `incremental=false` or `recompute=full` to rescan every selected file and refresh the on-disk cache.
+  - Admin responses include lightweight `cache` metadata (`mode`, `files_reused`, `files_parsed`, `files_appended`). Restricted tenants do not receive `cache` or `sink`.
   - Cached in a bounded LRU (64 entries). Rate-limited per viewer.
 - `GET /api/v1/events?limit=100[&reason=...][&host=...][&q=...][&tenant=...][&source=...]`
   - Scans recent sink files (newest first) and returns matching events with full raw JSON payload.
@@ -52,8 +54,11 @@
 # Health check
 curl -s http://127.0.0.1:8443/health | jq .
 
-# Dashboard stats with Bearer token
+# Dashboard stats with Bearer token (incremental cache by default)
 curl -s -H "Authorization: Bearer $LOGFILTER_TOKEN"   "https://logfilter.example.com:8443/api/v1/stats?since=1h" | jq .
+
+# Force a full stats recompute
+curl -s -H "Authorization: Bearer $LOGFILTER_TOKEN"   "https://logfilter.example.com:8443/api/v1/stats?since=1h&recompute=full" | jq .
 
 # Preview an incident backfill (dry_run)
 curl -s -X POST -H "Authorization: Bearer $LOGFILTER_TOKEN"   -H "Content-Type: application/json"   -d '{

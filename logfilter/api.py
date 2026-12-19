@@ -858,12 +858,21 @@ def whoami(v=Depends(viewer)):
 
 @app.get("/api/v1/stats")
 def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str = Query("", max_length=1024),
-          source: str = Query("", max_length=1024), v=Depends(viewer)):
+          source: str = Query("", max_length=1024), incremental: bool = Query(True),
+          recompute: str = Query("", max_length=16), v=Depends(viewer)):
     if since not in STATS_WINDOWS:
         raise HTTPException(422, "since must be one of " + ", ".join(STATS_WINDOWS))
+    rec = (recompute or "").strip().lower()
+    if rec not in ("", "full", "incremental"):
+        raise HTTPException(422, "recompute must be full or incremental")
+    full = (not incremental) or rec == "full"
     scope = effective_scope(v, tenant)
     hl, sl = split_names(hosts), split_names(source)
-    args = [os.environ.get("LOGFILTER_STATS_BIN") or ("/usr/local/bin/logfilter-stats" if os.path.exists("/usr/local/bin/logfilter-stats") else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "logfilter-stats")), "--since", STATS_WINDOWS[since], "--json", "--top", "15"]
+    args = [os.environ.get("LOGFILTER_STATS_BIN") or ("/usr/local/bin/logfilter-stats" if os.path.exists("/usr/local/bin/logfilter-stats") else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "logfilter-stats")), "--since", STATS_WINDOWS[since], "--json", "--top", "15", "--base", CFG["base"]]
+    if full:
+        args.append("--full-recompute")
+    else:
+        args.append("--incremental")
     if scope is not None:
         args += ["--scope", json.dumps(scope, sort_keys=True)]
     for x in hl:
@@ -882,11 +891,12 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
             raise HTTPException(429, "rate limit %d stats requests/min" % limit)
         dq.append(now)
     data = None
-    with STATS_LOCK:
-        hit = STATS_CACHE.get(key)
-        if hit and now - hit[0] < CFG["stats_cache_secs"]:
-            STATS_CACHE.move_to_end(key)
-            data = hit[1]
+    if not full:
+        with STATS_LOCK:
+            hit = STATS_CACHE.get(key)
+            if hit and now - hit[0] < CFG["stats_cache_secs"]:
+                STATS_CACHE.move_to_end(key)
+                data = hit[1]
     if data is None:
         try:
             p = subprocess.run(args, capture_output=True, text=True, timeout=90, check=True)
@@ -896,6 +906,9 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
         with STATS_LOCK:
             STATS_CACHE[key] = (time.time(), data)
             STATS_CACHE.move_to_end(key)
+            if full:
+                inc_key = json.dumps([("--incremental" if x == "--full-recompute" else x) for x in args])
+                STATS_CACHE.pop(inc_key, None)
             max_entries = int(CFG.get("stats_cache_max", STATS_CACHE_MAX))
             while len(STATS_CACHE) > max_entries:
                 STATS_CACHE.popitem(last=False)
@@ -904,7 +917,7 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
                 STATS_CACHE.pop(k, None)
     data = dict(data)
     if not v["all"]:
-        for k in ("sink", "counters_total"):
+        for k in ("sink", "counters_total", "cache"):
             data.pop(k, None)
         data["reduction"] = {k: x for k, x in data.get("reduction", {}).items() if k != "raw_events_hourly_counters"}
     data["viewer"] = public_viewer(v)

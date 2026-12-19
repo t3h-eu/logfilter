@@ -29,7 +29,7 @@ main{padding:16px 18px;max-width:1500px;margin:0 auto}
 .card .k{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 .card .v{font-size:26px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums}
 .card .s{color:var(--mut);font-size:12px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:14px}
 .box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow:auto}
 .box h2{font-size:13px;margin:0 0 8px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
 table{width:100%;border-collapse:collapse}
@@ -81,6 +81,10 @@ pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.4 ui-monospac
 #hm-cv{display:block;width:100%;min-height:80px}
 .hmtip{position:absolute;z-index:6;pointer-events:none;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;line-height:1.5;box-shadow:0 4px 14px rgba(0,0,0,.35);white-space:nowrap}
 .hmtip b{font-size:13px}
+.sitefoot{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;justify-content:center;padding:12px 18px 18px;color:var(--mut);font-size:12px;border-top:1px solid var(--line)}
+.sitefoot a{color:var(--acc);text-decoration:none}
+.sitefoot a:hover,.sitefoot a:focus{text-decoration:underline}
+@media(max-width:640px){.sitefoot{padding:10px 12px 16px;gap:6px 10px}}
 
 </style>
 </head>
@@ -110,6 +114,10 @@ pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.4 ui-monospac
 </nav>
 <main>
 <section class="tab act" id="tab-stats">
+  <div class="filters" id="statstools">
+    <label class="chk" id="incwrap" title="Znovu použít cache nezměněných sink souborů"><input type="checkbox" id="incremental" checked> inkrementální přehled</label>
+    <button id="fullrecompute" title="Přepočítat přehled ze všech sink souborů">Plný přepočet</button>
+  </div>
   <div class="cards" id="kpis"></div>
   <div class="box epsbox"><h2>EPS – události za sekundu (uzavřená 60s okna)</h2>
     <div class="epsgrp">
@@ -158,6 +166,11 @@ pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.4 ui-monospac
   <div class="grid" id="statusgrid"></div>
 </section>
 </main>
+<footer class="sitefoot">
+  <span>LogFilter</span>
+  <a href="https://github.com/t3h-eu/logfilter" target="_blank" rel="noopener noreferrer">GitHub t3h-eu/logfilter</a>
+  <a href="https://github.com/t3h-eu/logfilter/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GNU GPLv3 (GPL-3.0-or-later)</a>
+</footer>
 <script>
 (function(){
 "use strict";
@@ -214,7 +227,9 @@ function renderStats(d){
   var b=d.breakdown||{};
   ranking($("#t-host"),top(b.host),"host");ranking($("#t-reason"),top(b.reason),"důvod");
   ranking($("#t-severity"),top(b.severity),"závažnost");ranking($("#t-source"),top(b.source),"zdroj");
-  $("#statsfoot").textContent="Období "+when(d.period&&d.period.since)+" – "+when(d.period&&d.period.until)+" · sink "+nf(d.sink&&d.sink.files)+" souborů, "+bytes((d.sink&&d.sink.bytes)||0)+" · okno "+d.window;
+  var cache=d.cache||{}, cacheTxt="";
+  if(cache.mode)cacheTxt=" · cache "+cache.mode+(cache.files_reused!=null?(" · znovu použito "+nf(cache.files_reused)+" / parsováno "+nf(cache.files_parsed)):"");
+  $("#statsfoot").textContent="Období "+when(d.period&&d.period.since)+" – "+when(d.period&&d.period.until)+" · sink "+nf(d.sink&&d.sink.files)+" souborů, "+bytes((d.sink&&d.sink.bytes)||0)+" · okno "+d.window+cacheTxt;
 }
 var evData=[];
 function renderEvents(d){
@@ -259,10 +274,16 @@ function renderStatus(d){
   else kv(t,"Index","není","warn");
   b.appendChild(t);g.appendChild(b);
 }
-function load(){
+function statsUrl(full){
+  var inc=(!full && $("#incremental") && $("#incremental").checked)?"true":"false";
+  var rec=inc==="true"?"":"&recompute=full";
+  return "/api/v1/stats?since="+encodeURIComponent($("#win").value)+"&incremental="+inc+rec+scopeQ();
+}
+function load(full){
+  if(full!==true)full=false;
   var my=++seq;showErr("");
   var p;
-  if(tab==="stats")p=api("/api/v1/stats?since="+encodeURIComponent($("#win").value)+scopeQ()).then(function(d){d.window=$("#win").value;return d}).then(function(d){if(my===seq)renderStats(d)});
+  if(tab==="stats")p=api(statsUrl(!!full)).then(function(d){d.window=$("#win").value;return d}).then(function(d){if(my===seq)renderStats(d)});
   else if(tab==="events"){
     var q="?limit="+$("#f-limit").value+"&reason="+encodeURIComponent($("#f-reason").value)+"&host="+encodeURIComponent($("#f-host").value)+"&q="+encodeURIComponent($("#f-q").value);
     p=api("/api/v1/events"+q+scopeQ()).then(function(d){if(my===seq)renderEvents(d)});
@@ -273,7 +294,9 @@ function sched(){clearInterval(timer);timer=null;if($("#auto").checked)timer=set
 document.querySelectorAll("nav button").forEach(function(b){b.addEventListener("click",function(){
   tab=b.dataset.tab;document.querySelectorAll("nav button").forEach(function(x){x.classList.toggle("act",x===b)});
   document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("act",x.id==="tab-"+tab)});load();hmSync()})});
-$("#reload").addEventListener("click",load);$("#scope").addEventListener("change",load);$("#tenant").addEventListener("change",function(){fillScope();load()});
+$("#reload").addEventListener("click",function(){load(false)});$("#fullrecompute").addEventListener("click",function(){load(true)});
+$("#incremental").addEventListener("change",function(){try{localStorage.setItem("lf_stats_inc",this.checked?"1":"0")}catch(e){}if(tab==="stats")load(false)});
+$("#scope").addEventListener("change",load);$("#tenant").addEventListener("change",function(){fillScope();load()});
 function opt(sel,val,txt){var o=el("option",null,txt);o.value=val;sel.appendChild(o)}
 var who=null;
 function fillScope(){
@@ -488,6 +511,7 @@ function theme(t){document.documentElement.setAttribute("data-theme",t);localSto
 $("#theme").addEventListener("click",function(){theme(document.documentElement.getAttribute("data-theme")==="dark"?"light":"dark")});
 var st=localStorage.getItem("lf_theme");theme(st||(window.matchMedia&&matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"));
 if(localStorage.getItem("lf_auto")==="0")$("#auto").checked=false;
+if(localStorage.getItem("lf_stats_inc")==="0")$("#incremental").checked=false;
 initViewer().then(function(){var h0=location.hash.replace('#','');if(h0==='events'||(h0==='status'&&me&&me.allow_status)){document.querySelector('nav button[data-tab='+h0+']').click()}else{load()}});
 sched();
 })();
