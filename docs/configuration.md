@@ -56,7 +56,7 @@ Copy from [`config/api.json.example`](../config/api.json.example). Set `LOGFILTE
 | `backfill_job_timeout_secs` | `600` | Overall wall-clock timeout for a backfill job |
 | `stats_cache_max` | `64` | Maximum in-memory `/api/v1/stats` cache entries (LRU) |
 | `stats_req_per_min` | `30` | Per-viewer rate limit for `/api/v1/stats` |
-| *(stats incremental cache)* | `$LOGFILTER_BASE/state/stats-cache/` | On-disk per-file cache used by `logfilter-stats` and `/api/v1/stats`. Override with `LOGFILTER_STATS_CACHE` or `logfilter-stats --cache-dir`. The directory lives under `LOGFILTER_BASE` so Docker `read_only: true` and systemd `ReadWritePaths=/srv/logfilter` keep working. |
+| *(stats incremental cache)* | `$LOGFILTER_BASE/state/stats-cache/` | On-disk per-file SQLite cache used by `logfilter-stats` and `/api/v1/stats`. Strings are interned and queries aggregate in SQL so cache size and RSS stay bounded. Override with `LOGFILTER_STATS_CACHE` or `logfilter-stats --cache-dir`. The directory lives under `LOGFILTER_BASE` so Docker `read_only: true` and systemd `ReadWritePaths=/srv/logfilter` keep working. |
 | `archive_ssh_host` | `""` | Optional remote raw-log archive host (empty disables SSH check/backfill) |
 | `archive_ssh_port` | `22` | SSH port on remote archive host |
 | `archive_ssh_user` | `logread` | Restricted SSH user on remote archive host |

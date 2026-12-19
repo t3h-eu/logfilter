@@ -116,7 +116,7 @@ logfilter-stats --since -24h --tenant network-ops --json
 logfilter-stats --since -1h --full-recompute --json
 ```
 
-By default `logfilter-stats` reuses a per-file incremental cache in `$LOGFILTER_BASE/state/stats-cache/` and only re-parses new, appended, or replaced sink files. Use `--full-recompute` to rescan every selected file and refresh the cache, or `--no-cache` to skip the cache entirely. The dashboard Overview refresh is incremental by default and offers **Plný přepočet** for a full recompute.
+By default `logfilter-stats` reuses a compact per-file SQLite cache in `$LOGFILTER_BASE/state/stats-cache/` and only re-parses new, appended, or replaced sink files. Use `--full-recompute` to rescan every selected file and refresh the cache, or `--no-cache` to skip the cache entirely. The dashboard Overview refresh is incremental by default and offers **Plný přepočet** for a full recompute.
 
 ## License
 
