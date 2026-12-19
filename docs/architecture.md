@@ -26,6 +26,7 @@ LogFilter acts as a **shadow-mode pre-filter and Lightweight SIEM**. It never mo
    - **RFC 5424 Syslog (optional):** Forwarded events and summaries can be sent over TCP to an external SIEM or local rsyslog receiver (`syslog_target`) with structured data `[logfilter@32473 score="..." window="..." decision="..." reason="..." tpl="..."]`.
 5. **Web Dashboard, Live Heatmap & Backfill API (`logfilter-api`, `:8443`):**
    - Serves the single-page UI (`/`) with dynamic CSP SHA-256 hashes computed for inline `<style>` and `<script>`.
+   - **Overview stats:** `GET /api/v1/stats` shells out to `logfilter-stats`. Incremental mode (default) reuses per-file compact records in `state/stats-cache/`, keyed by `(dev, ino, size, mtime_ns)`, and re-parses only appended or replaced sink files. Sliding `since`/`until` windows and tenant/host/source filters are applied after cache load so the result matches a full scan. Callers can request `recompute=full` for a complete rescan.
    - **Live Heatmap:** `GET /api/v1/heatmap` and SSE `GET /api/v1/heatmap/stream` (with `X-Accel-Buffering: no`, 3 s update cadence, max 8 concurrent streams returning `429` above limit) render the top 48 hosts across 30 min / 60 min / 3 h of 60-second windows in raw activity (log scale) or anomaly (z-score) mode.
    - **Incident Backfill:** Reads `state/raw-index.json` (maintained by `indexer.py`), streams matching time-window files from a remote archive host via restricted SSH (`logfilter-export`), filters events, and delivers them to `out/ready/incidents/`, the local sink, and optionally RFC 5424 syslog.
 
@@ -42,5 +43,5 @@ LogFilter acts as a **shadow-mode pre-filter and Lightweight SIEM**. It never mo
 | `out/ready/incidents/` | Backfill incident output packages |
 | `features/` | Daily per-window feature vectors (60 s granularity) |
 | `models/` | Persisted EWMA baseline (`baseline.json`) |
-| `state/` | `counters.json`, `raw-index.json`, and `jobs/*.json` |
+| `state/` | `counters.json`, `raw-index.json`, `jobs/*.json`, and `stats-cache/` (incremental Overview/stats aggregates) |
 | `audit/` | Append-only JSONL API audit trail |

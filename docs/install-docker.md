@@ -51,6 +51,7 @@ docker compose exec api sh -c 'mkdir -p /srv/logfilter/in/incoming/myapp && echo
 View CLI statistics inside the container:
 ```bash
 docker compose exec api logfilter-stats --since -15m
+docker compose exec api logfilter-stats --since -15m --full-recompute
 ```
 
 ## 3. Production Hardening in Docker

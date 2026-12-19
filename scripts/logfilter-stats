@@ -8,21 +8,31 @@ shows what the filter forwarded ("what the SIEM got").
 Reads the sink <LOGFILTER_BASE>/out/poc-sink/*.ndjson[.gz] (forwarded events + one summary record
 per closed 60 s window and source/host) and <LOGFILTER_BASE>/state/counters.json. Stdlib only.
 
+Incremental mode (default) keeps a per-file cache of compact parsed records under
+<LOGFILTER_BASE>/state/stats-cache/, keyed by (dev, ino, size, mtime_ns). Unchanged files are
+reused; appended plain files are parsed from the last complete line; rotated, rewritten, gzipped,
+or deleted files are invalidated. Query-time filters (sliding since/until, tenant AND-scope,
+host/source) are applied after cache load so the numbers match a full scan.
+
 Usage:
   logfilter-stats [--since SPEC] [--until SPEC] [--top N] [--json]
                   [--host GLOB] [--source GLOB] [--tenant NAME]
+                  [--incremental] [--no-cache] [--full-recompute] [--cache-dir DIR]
 
 Examples:
   logfilter-stats                          # last 1 hour
   logfilter-stats --since -24h --top 20
   logfilter-stats --since -1h --tenant network-ops --json
+  logfilter-stats --since -1h --full-recompute --json
 """
-import argparse, collections, datetime as dt, fnmatch, glob, gzip, json, math, os, re, sys
+import argparse, collections, datetime as dt, fcntl, fnmatch, glob, gzip, json, math, os, re, sys
 
 BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
 TENANTS = os.environ.get("LOGFILTER_TENANTS_FILE", "/etc/logfilter/tenants.json")
 DIMS = {"source": ("log", "source"), "host": ("host", "name"), "severity": ("event", "severity"),
         "reason": ("logfilter", "reason"), "incident": ("incident", "id"), "decision": ("logfilter", "decision")}
+CACHE_SCHEMA = 1
+CACHE_DIR_MODE, CACHE_FILE_MODE = 0o750, 0o640
 
 
 def parse_time(s, now):
@@ -114,6 +124,365 @@ def eps_stats(minutes, per_min):
             "max": r(s[-1]), "current": r(vals[-1])}
 
 
+def extract_record(r):
+    """Compact stats fields from one sink JSON object. None if the line is not a JSON object."""
+    if not isinstance(r, dict):
+        return None
+    lf = r.get("logfilter") or {}
+    reason = lf.get("reason")
+    host, source = g(r, ("host", "name")), g(r, ("log", "source"))
+    if reason == "summary":
+        reasons = lf.get("reasons", [])
+        try:
+            rs = "; ".join(reasons)[:120]
+        except TypeError:
+            rs = ""
+        return {"k": "s", "ws": lf.get("window_start"), "h": host, "src": source,
+                "count": (lf.get("features") or {}).get("count"),
+                "fwd": lf.get("forwarded"), "drop": lf.get("would_drop"),
+                "wd": lf.get("window_decision", "?"), "anom": bool(lf.get("anomalous")),
+                "score": lf.get("anomaly_score", 0), "wid": lf.get("window_id"), "rs": rs}
+    dims = {}
+    for d, path in DIMS.items():
+        v = g(r, path)
+        if v is not None:
+            dims[d] = v
+    fg = r.get("fg") or {}
+    return {"k": "e", "fa": lf.get("forwarded_at"), "ts": r.get("@timestamp"),
+            "h": host, "src": source, "reason": reason, "inc": g(r, ("incident", "id")),
+            "dims": dims, "tid": lf.get("template_id"), "tpl": lf.get("template", ""),
+            "fg": ("%s/%s" % (fg.get("type", "-"), fg.get("subtype", "-"))) if fg else None}
+
+
+def parse_lines(lines):
+    recs = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        rec = extract_record(r)
+        if rec is not None:
+            recs.append(rec)
+    return recs
+
+
+def parse_plain(path, start=0):
+    """Parse complete NDJSON lines from byte offset start. Returns (records, new_offset)."""
+    recs, offset = [], start
+    with open(path, "rb") as f:
+        f.seek(start)
+        data = f.read()
+    if not data:
+        return recs, offset
+    last_nl = data.rfind(b"\n")
+    if last_nl < 0:
+        return recs, offset
+    chunk = data[:last_nl + 1]
+    recs = parse_lines(chunk.decode("utf-8", "replace").split("\n"))
+    return recs, start + last_nl + 1
+
+
+def parse_gzip(path):
+    with gzip.open(path, "rt", errors="replace") as f:
+        recs = parse_lines(f)
+    return recs, os.path.getsize(path)
+
+
+def file_ident(path):
+    st = os.stat(path)
+    return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "mtime_ns": getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))}
+
+
+def cache_name(path):
+    return os.path.basename(path) + ".v%d.json" % CACHE_SCHEMA
+
+
+def load_cache_entry(cache_dir, path):
+    fp = os.path.join(cache_dir, cache_name(path))
+    try:
+        with open(fp) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA:
+        return None
+    if not isinstance(data.get("records"), list):
+        return None
+    return data
+
+
+def atomic_write_json(path, obj):
+    tmp = path + ".tmp.%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CACHE_FILE_MODE)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, CACHE_FILE_MODE)
+    except OSError:
+        pass
+
+
+def ensure_cache_dir(cache_dir):
+    try:
+        os.makedirs(cache_dir, mode=CACHE_DIR_MODE, exist_ok=True)
+        return os.access(cache_dir, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+class CacheLock:
+    def __init__(self, cache_dir):
+        self.fd = None
+        self.path = os.path.join(cache_dir, ".lock")
+
+    def __enter__(self):
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, CACHE_FILE_MODE)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except OSError:
+            if self.fd is not None:
+                try:
+                    os.close(self.fd)
+                except OSError:
+                    pass
+                self.fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        return False
+
+
+def prune_cache(cache_dir, live_names):
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return
+    keep = {cache_name(n) for n in live_names}
+    keep.add(".lock")
+    for n in names:
+        if n in keep or n.endswith(".tmp") or ".tmp." in n:
+            if ".tmp." in n or n.endswith(".tmp"):
+                try:
+                    os.unlink(os.path.join(cache_dir, n))
+                except OSError:
+                    pass
+            continue
+        if n.endswith(".json") or n.endswith(".ndjson.v%d.json" % CACHE_SCHEMA) or ".v" in n:
+            try:
+                os.unlink(os.path.join(cache_dir, n))
+            except OSError:
+                pass
+
+
+def load_file_records(path, cache_dir, use_cache, write_cache, stats):
+    """Return compact records for one sink file, using/updating the per-file cache."""
+    ident = file_ident(path)
+    gz = path.endswith(".gz")
+    if use_cache and cache_dir:
+        entry = load_cache_entry(cache_dir, path)
+        if entry and entry.get("dev") == ident["dev"] and entry.get("ino") == ident["ino"]:
+            same = (entry.get("size") == ident["size"] and entry.get("mtime_ns") == ident["mtime_ns"]
+                    and entry.get("offset") == ident["size"])
+            if same:
+                stats["files_reused"] += 1
+                return entry["records"]
+            appended = (not gz and isinstance(entry.get("offset"), int) and entry.get("size") == entry.get("offset")
+                        and ident["size"] > entry["offset"] and entry.get("offset") >= 0)
+            if appended:
+                extra, offset = parse_plain(path, entry["offset"])
+                recs = list(entry["records"]) + extra
+                stats["files_appended"] += 1
+                stats["files_parsed"] += 1
+                if write_cache:
+                    save_entry(cache_dir, path, ident, offset, recs)
+                return recs
+    if gz:
+        recs, offset = parse_gzip(path)
+    else:
+        recs, offset = parse_plain(path, 0)
+    stats["files_parsed"] += 1
+    if write_cache and cache_dir:
+        save_entry(cache_dir, path, ident, offset, recs)
+    return recs
+
+
+def save_entry(cache_dir, path, ident, offset, recs):
+    payload = {"schema": CACHE_SCHEMA, "name": os.path.basename(path),
+               "dev": ident["dev"], "ino": ident["ino"], "size": ident["size"],
+               "mtime_ns": ident["mtime_ns"], "offset": offset, "records": recs}
+    # Refresh identity after parse. For plain files, persist the consumed offset as size so a
+    # concurrent append during the read is picked up on the next incremental pass.
+    try:
+        ident2 = file_ident(path)
+        if ident2["dev"] != ident["dev"] or ident2["ino"] != ident["ino"]:
+            return
+        if path.endswith(".gz"):
+            payload.update(ident2)
+            payload["offset"] = ident2["size"]
+        else:
+            if ident2["size"] < offset:
+                return
+            payload["dev"] = ident2["dev"]
+            payload["ino"] = ident2["ino"]
+            payload["mtime_ns"] = ident2["mtime_ns"]
+            payload["size"] = offset
+            payload["offset"] = offset
+    except OSError:
+        return
+    try:
+        atomic_write_json(os.path.join(cache_dir, cache_name(path)), payload)
+    except OSError:
+        pass
+
+
+def select_files(base, since, until):
+    files = []
+    for p in sorted(glob.glob(os.path.join(base, "out/poc-sink/*.ndjson*"))):
+        m = re.search(r"(\d{8})\.ndjson", os.path.basename(p))
+        if m:
+            day = dt.datetime.strptime(m.group(1), "%Y%m%d").replace(tzinfo=dt.timezone.utc)
+            if day + dt.timedelta(days=1) < since or day > until + dt.timedelta(minutes=5):
+                continue
+        files.append(p)
+    return files
+
+
+def aggregate(file_records, files, since, until, dims, top, incident, ok, filtered, base):
+    by = {d: collections.Counter() for d in dims}
+    tpl, tpl_text = collections.Counter(), {}
+    subtype = collections.Counter()
+    windows = collections.Counter()
+    anom = []
+    n_events = n_summary = n_backfill = 0
+    seen_minutes = set()
+    raw_min, fwd_min = collections.Counter(), collections.Counter()
+    raw_by_src = collections.Counter()
+    dropped = 0
+    tmin = tmax = fmax = None
+    size = 0
+    for p, recs in zip(files, file_records):
+        size += os.path.getsize(p)
+        for rec in recs:
+            host, source = rec.get("h"), rec.get("src")
+            if rec.get("k") == "s":
+                ws = ptime(rec.get("ws"))
+                if ws is None or ws < since or ws >= until or incident:
+                    continue
+                mk = ws.strftime("%Y-%m-%dT%H:%M")
+                seen_minutes.add(mk)
+                if not ok(host, source):
+                    continue
+                n_summary += 1
+                cnt = int(rec.get("count") or 0)
+                raw_min[mk] += cnt
+                fwd_min[mk] += int(rec.get("fwd") or 0)
+                raw_by_src[str(source)] += cnt
+                dropped += max(int(rec.get("drop") or 0), 0)
+                windows[rec.get("wd", "?")] += 1
+                if rec.get("anom"):
+                    anom.append((rec.get("score", 0), rec.get("wid"), cnt,
+                                 rec.get("fwd") or 0, rec.get("rs") or ""))
+                continue
+            t = ptime(rec.get("fa") or rec.get("ts"))
+            if t is None or t < since or t > until:
+                continue
+            if incident and rec.get("inc") != incident:
+                continue
+            if not ok(host, source):
+                continue
+            n_events += 1
+            fmax = t if fmax is None or t > fmax else fmax
+            reason = rec.get("reason")
+            if reason == "incident_backfill":
+                n_backfill += 1
+            et = ptime(rec.get("ts"))
+            if et:
+                tmin = et if tmin is None or et < tmin else tmin
+                tmax = et if tmax is None or et > tmax else tmax
+            rec_dims = rec.get("dims") or {}
+            for d in dims:
+                v = rec_dims.get(d)
+                if v is not None:
+                    by[d][str(v)] += 1
+            tid = rec.get("tid")
+            if tid:
+                tpl[tid] += 1
+                tpl_text.setdefault(tid, rec.get("tpl", ""))
+            fg = rec.get("fg")
+            if fg:
+                subtype[fg] += 1
+
+    minutes = sorted(seen_minutes)
+    raw = sum(raw_min.values())
+    counters_total, raw_hourly = None, None
+    if not filtered:
+        try:
+            with open(os.path.join(base, "state/counters.json")) as f:
+                c = json.load(f)
+            counters_total = c.get("total", {})
+            lo, hi = since.strftime("%Y-%m-%dT%H"), until.strftime("%Y-%m-%dT%H")
+            raw_hourly = sum(h.get("raw_events", 0) for hr, h in c.get("hourly", {}).items() if lo <= hr <= hi)
+        except (OSError, ValueError):
+            pass
+    sent = n_events - n_backfill
+    red = (1 - sent / raw) if raw else None
+    red_sum = (1 - (sent + n_summary) / raw) if raw else None
+    top_anom = sorted(anom, key=lambda x: -(x[0] or 0))[:top]
+    expected = max(0, int((until - since).total_seconds() // 60) - 1)
+    eps = {"raw": eps_stats(minutes, raw_min), "forwarded": eps_stats(minutes, fwd_min),
+           "minutes_observed": len(minutes), "minutes_missing": max(0, expected - len(minutes)),
+           "current_minute": (minutes[-1] + ":00Z") if minutes else None, "window_secs": 60}
+    return {
+        "period": {"since": since.isoformat(), "until": until.isoformat()},
+        "filtered": filtered,
+        "sink": {"files": len(files), "bytes": size},
+        "events": {"forwarded": sent, "incident_backfill": n_backfill, "summary_records": n_summary,
+                   "first_event": tmin.isoformat() if tmin else None, "last_event": tmax.isoformat() if tmax else None,
+                   "last_forwarded": fmax.isoformat() if fmax else None},
+        "reduction": {"raw_events": raw, "forwarded_events": sent, "reduction_ratio": red,
+                      "reduction_ratio_incl_summaries": red_sum, "scorer_dropped": dropped,
+                      "raw_by_source": dict(raw_by_src), "raw_events_hourly_counters": raw_hourly},
+        "eps": eps,
+        "windows": dict(windows),
+        "breakdown": {d: dict(by[d].most_common(top)) for d in dims},
+        "top_templates": [{"template_id": t, "count": n, "template": tpl_text.get(t, "")} for t, n in tpl.most_common(top)],
+        "top_fg_subtypes": dict(subtype.most_common(top)),
+        "top_anomalous_windows": [{"score": s, "window_id": w, "events": n, "forwarded": fw, "reasons": rs}
+                                  for s, w, n, fw, rs in top_anom],
+        "counters_total": counters_total,
+        "_print": {"by": by, "tpl": tpl, "tpl_text": tpl_text, "subtype": subtype, "windows": windows,
+                   "top_anom": top_anom, "raw": raw, "sent": sent, "n_summary": n_summary,
+                   "n_backfill": n_backfill, "red": red, "red_sum": red_sum, "eps": eps,
+                   "tmin": tmin, "tmax": tmax, "raw_by_src": raw_by_src, "size": size, "files": files,
+                   "minutes": minutes},
+    }
+
+
+def default_cache_dir(base):
+    env = os.environ.get("LOGFILTER_STATS_CACHE")
+    return env if env else os.path.join(base, "state", "stats-cache")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", default="-24h")
@@ -128,6 +497,14 @@ def main():
     ap.add_argument("--tenants-file", default=TENANTS)
     ap.add_argument("--base", default=BASE)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--incremental", action="store_true", default=True,
+                    help="reuse the per-file stats cache (default)")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="full scan; do not read or write the incremental cache")
+    ap.add_argument("--full-recompute", action="store_true",
+                    help="full scan of every selected sink file, then refresh the cache")
+    ap.add_argument("--cache-dir", default=None,
+                    help="incremental cache directory (default: <base>/state/stats-cache)")
     argv, i = [], 0
     raw = sys.argv[1:]
     while i < len(raw):  # allow "--since -2h" (argparse would read -2h as an option)
@@ -146,162 +523,88 @@ def main():
             sys.exit("unknown --by dimension %s (use %s)" % (d, ",".join(DIMS)))
     ok, filtered = make_filter(a)
 
-    files = []
-    for p in sorted(glob.glob(os.path.join(a.base, "out/poc-sink/*.ndjson*"))):
-        m = re.search(r"(\d{8})\.ndjson", os.path.basename(p))
-        if m:
-            day = dt.datetime.strptime(m.group(1), "%Y%m%d").replace(tzinfo=dt.timezone.utc)
-            if day + dt.timedelta(days=1) < since or day > until + dt.timedelta(minutes=5):
-                continue
-        files.append(p)
+    files = select_files(a.base, since, until)
+    write_cache = not a.no_cache
+    use_cache = write_cache and not a.full_recompute
+    cache_dir = a.cache_dir or default_cache_dir(a.base)
+    cache_stats = {"enabled": bool(use_cache), "writable": False, "schema": CACHE_SCHEMA,
+                   "files_reused": 0, "files_parsed": 0, "files_appended": 0, "mode":
+                   "none" if a.no_cache else ("full" if a.full_recompute else "incremental")}
+    file_records = []
+    live = []
+    try:
+        live = [os.path.basename(p) for p in glob.glob(os.path.join(a.base, "out/poc-sink/*.ndjson*"))]
+    except OSError:
+        live = [os.path.basename(p) for p in files]
 
-    by = {d: collections.Counter() for d in dims}
-    tpl, tpl_text = collections.Counter(), {}
-    subtype = collections.Counter()
-    windows = collections.Counter()
-    anom = []
-    n_events = n_summary = n_backfill = 0
-    seen_minutes = set()
-    raw_min, fwd_min = collections.Counter(), collections.Counter()
-    raw_by_src = collections.Counter()
-    dropped = 0
-    tmin = tmax = fmax = None
-    size = 0
-    for p in files:
-        size += os.path.getsize(p)
-        with open_any(p) as f:
-            for line in f:
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                lf = r.get("logfilter") or {}
-                reason = lf.get("reason")
-                host, source = g(r, ("host", "name")), g(r, ("log", "source"))
-                if reason == "summary":
-                    ws = ptime(lf.get("window_start"))
-                    if ws is None or ws < since or ws >= until or a.incident:
-                        continue
-                    mk = ws.strftime("%Y-%m-%dT%H:%M")
-                    seen_minutes.add(mk)
-                    if not ok(host, source):
-                        continue
-                    n_summary += 1
-                    cnt = int((lf.get("features") or {}).get("count") or 0)
-                    raw_min[mk] += cnt
-                    fwd_min[mk] += int(lf.get("forwarded") or 0)
-                    raw_by_src[str(source)] += cnt
-                    dropped += max(int(lf.get("would_drop") or 0), 0)
-                    windows[lf.get("window_decision", "?")] += 1
-                    if lf.get("anomalous"):
-                        anom.append((lf.get("anomaly_score", 0), lf.get("window_id"), cnt,
-                                     lf.get("forwarded", 0), "; ".join(lf.get("reasons", []))[:120]))
-                    continue
-                t = ptime(lf.get("forwarded_at") or r.get("@timestamp"))
-                if t is None or t < since or t > until:
-                    continue
-                if a.incident and g(r, ("incident", "id")) != a.incident:
-                    continue
-                if not ok(host, source):
-                    continue
-                n_events += 1
-                fmax = t if fmax is None or t > fmax else fmax
-                if reason == "incident_backfill":
-                    n_backfill += 1
-                et = ptime(r.get("@timestamp"))
-                if et:
-                    tmin = et if tmin is None or et < tmin else tmin
-                    tmax = et if tmax is None or et > tmax else tmax
-                for d in dims:
-                    v = g(r, DIMS[d])
-                    if v is not None:
-                        by[d][str(v)] += 1
-                tid = lf.get("template_id")
-                if tid:
-                    tpl[tid] += 1
-                    tpl_text.setdefault(tid, lf.get("template", ""))
-                fg = r.get("fg") or {}
-                if fg:
-                    subtype["%s/%s" % (fg.get("type", "-"), fg.get("subtype", "-"))] += 1
+    def load_all():
+        recs = []
+        for p in files:
+            recs.append(load_file_records(p, cache_dir if (use_cache or write_cache) else None,
+                                          use_cache, write_cache and cache_stats["writable"], cache_stats))
+        return recs
 
-    minutes = sorted(seen_minutes)
-    raw = sum(raw_min.values())
-    counters_total, raw_hourly = None, None
-    if not filtered:
-        try:
-            with open(os.path.join(a.base, "state/counters.json")) as f:
-                c = json.load(f)
-            counters_total = c.get("total", {})
-            lo, hi = since.strftime("%Y-%m-%dT%H"), until.strftime("%Y-%m-%dT%H")
-            raw_hourly = sum(h.get("raw_events", 0) for hr, h in c.get("hourly", {}).items() if lo <= hr <= hi)
-        except (OSError, ValueError):
-            pass
-    sent = n_events - n_backfill
-    red = (1 - sent / raw) if raw else None
-    red_sum = (1 - (sent + n_summary) / raw) if raw else None
-    top_anom = sorted(anom, key=lambda x: -(x[0] or 0))[:a.top]
-    expected = max(0, int((until - since).total_seconds() // 60) - 1)
-    eps = {"raw": eps_stats(minutes, raw_min), "forwarded": eps_stats(minutes, fwd_min),
-           "minutes_observed": len(minutes), "minutes_missing": max(0, expected - len(minutes)),
-           "current_minute": (minutes[-1] + ":00Z") if minutes else None, "window_secs": 60}
-    res = {
-        "period": {"since": since.isoformat(), "until": until.isoformat()},
-        "filtered": filtered,
-        "sink": {"files": len(files), "bytes": size},
-        "events": {"forwarded": sent, "incident_backfill": n_backfill, "summary_records": n_summary,
-                   "first_event": tmin.isoformat() if tmin else None, "last_event": tmax.isoformat() if tmax else None,
-                   "last_forwarded": fmax.isoformat() if fmax else None},
-        "reduction": {"raw_events": raw, "forwarded_events": sent, "reduction_ratio": red,
-                      "reduction_ratio_incl_summaries": red_sum, "scorer_dropped": dropped,
-                      "raw_by_source": dict(raw_by_src), "raw_events_hourly_counters": raw_hourly},
-        "eps": eps,
-        "windows": dict(windows),
-        "breakdown": {d: dict(by[d].most_common(a.top)) for d in dims},
-        "top_templates": [{"template_id": t, "count": n, "template": tpl_text.get(t, "")} for t, n in tpl.most_common(a.top)],
-        "top_fg_subtypes": dict(subtype.most_common(a.top)),
-        "top_anomalous_windows": [{"score": s, "window_id": w, "events": n, "forwarded": fw, "reasons": rs}
-                                  for s, w, n, fw, rs in top_anom],
-        "counters_total": counters_total,
-    }
+    if write_cache:
+        cache_stats["writable"] = ensure_cache_dir(cache_dir)
+        if cache_stats["writable"]:
+            with CacheLock(cache_dir):
+                file_records = load_all()
+                prune_cache(cache_dir, live)
+        else:
+            use_cache = False
+            cache_stats["enabled"] = False
+            write_cache = False
+            file_records = load_all()
+    else:
+        file_records = load_all()
+
+    res = aggregate(file_records, files, since, until, dims, a.top, a.incident, ok, filtered, a.base)
+    printed = res.pop("_print")
+    res["cache"] = cache_stats
     if a.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return
     pct = lambda x: "n/a" if x is None else "%.2f %%" % (100 * x)
     nf = lambda x: "-" if x is None else "%.2f" % x
-    er, ef = eps["raw"], eps["forwarded"]
+    er, ef = printed["eps"]["raw"], printed["eps"]["forwarded"]
     print("logfilter-stats  %s .. %s (UTC)%s" % (since.strftime("%Y-%m-%d %H:%M"), until.strftime("%Y-%m-%d %H:%M"),
                                                   "  [filtered]" if filtered else ""))
-    print("PoC sink: %d file(s), %.1f MB" % (len(files), size / 1e6))
+    print("PoC sink: %d file(s), %.1f MB" % (len(files), printed["size"] / 1e6))
+    if cache_stats["mode"] != "none":
+        print("Cache: %s  reused %d  parsed %d  appended %d" % (
+            cache_stats["mode"], cache_stats["files_reused"], cache_stats["files_parsed"], cache_stats["files_appended"]))
     print()
-    print("Raw events (window summaries):  %10d" % raw)
-    print("Forwarded events (SIEM):        %10d   (+ %d summary records, %d incident backfill)" % (sent, n_summary, n_backfill))
-    print("Reduction ratio:                %10s   (incl. summaries %s)" % (pct(red), pct(red_sum)))
+    print("Raw events (window summaries):  %10d" % printed["raw"])
+    print("Forwarded events (SIEM):        %10d   (+ %d summary records, %d incident backfill)" % (
+        printed["sent"], printed["n_summary"], printed["n_backfill"]))
+    print("Reduction ratio:                %10s   (incl. summaries %s)" % (pct(printed["red"]), pct(printed["red_sum"])))
     print("EPS raw (60 s windows):         min %s  avg %s  p95 %s  max %s  current %s" % (
         nf(er["min"]), nf(er["avg"]), nf(er["p95"]), nf(er["max"]), nf(er["current"])))
     print("EPS forwarded:                  avg %s  max %s  current %s   (%d minutes, %d missing)" % (
-        nf(ef["avg"]), nf(ef["max"]), nf(ef["current"]), eps["minutes_observed"], eps["minutes_missing"]))
-    print("Windows:                        %s" % (", ".join("%s=%d" % kv for kv in sorted(windows.items())) or "-"))
-    if tmin:
-        print("Forwarded event time range:     %s .. %s" % (tmin.strftime("%Y-%m-%d %H:%M:%S"), tmax.strftime("%Y-%m-%d %H:%M:%S")))
-    if raw_by_src:
-        print("Raw by source:                  %s" % ", ".join("%s=%d" % kv for kv in raw_by_src.most_common()))
+        nf(ef["avg"]), nf(ef["max"]), nf(ef["current"]), printed["eps"]["minutes_observed"], printed["eps"]["minutes_missing"]))
+    print("Windows:                        %s" % (", ".join("%s=%d" % kv for kv in sorted(printed["windows"].items())) or "-"))
+    if printed["tmin"]:
+        print("Forwarded event time range:     %s .. %s" % (printed["tmin"].strftime("%Y-%m-%d %H:%M:%S"),
+                                                            printed["tmax"].strftime("%Y-%m-%d %H:%M:%S")))
+    if printed["raw_by_src"]:
+        print("Raw by source:                  %s" % ", ".join("%s=%d" % kv for kv in printed["raw_by_src"].most_common()))
     for d in dims:
-        if by[d]:
+        if printed["by"][d]:
             print("\nBy %s:" % d)
-            for k, n in by[d].most_common(a.top):
+            for k, n in printed["by"][d].most_common(a.top):
                 print("  %8d  %s" % (n, k))
-    if tpl:
+    if printed["tpl"]:
         print("\nTop templates (forwarded):")
-        for t, n in tpl.most_common(a.top):
-            print("  %8d  %s  %s" % (n, t, tpl_text.get(t, "")[:90]))
-    if subtype:
+        for t, n in printed["tpl"].most_common(a.top):
+            print("  %8d  %s  %s" % (n, t, printed["tpl_text"].get(t, "")[:90]))
+    if printed["subtype"]:
         print("\nTop FortiGate type/subtype (forwarded):")
-        for t, n in subtype.most_common(a.top):
+        for t, n in printed["subtype"].most_common(a.top):
             print("  %8d  %s" % (n, t))
     print("\nTop anomalous windows:")
-    if not top_anom:
+    if not printed["top_anom"]:
         print("  (none)")
-    for s, w, n, fw, rs in top_anom:
+    for s, w, n, fw, rs in printed["top_anom"]:
         print("  score %6.2f  %s  events=%s forwarded=%s  %s" % (s or 0, w, n, fw, rs))
 
 
