@@ -3,6 +3,15 @@ from pathlib import Path
 
 import yaml
 
+SANDBOX_DIRECTIVES = (
+    "PrivateDevices=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "LockPersonality=yes",
+    "RestrictSUIDSGID=yes",
+)
+
 
 def test_compose_sandboxing(repo_root):
     data = yaml.safe_load((repo_root / "docker-compose.yml").read_text())
@@ -14,12 +23,33 @@ def test_compose_sandboxing(repo_root):
         assert svc.get("tmpfs"), name
 
 
+def test_dockerfile_root_owned_app_and_config(repo_root):
+    docker = (repo_root / "Dockerfile").read_text()
+    assert "chown -R logfilter:logfilter /srv/logfilter /var/lib/logfilter" in docker
+    assert "chown -R root:logfilter /opt/logfilter /etc/logfilter" in docker
+    assert "chown -R logfilter:logfilter /srv/logfilter /opt/logfilter /etc/logfilter" not in docker
+    assert "chmod 0750" in docker
+    assert "chmod 0640" in docker
+    assert "USER logfilter" in docker
+
+
 def test_systemd_and_docs_ownership(repo_root):
     api_unit = (repo_root / "systemd" / "logfilter-api.service").read_text()
     assert "User=logfilter" in api_unit
     assert "ProtectHome=yes" in api_unit
     docs = (repo_root / "docs" / "install-systemd.md").read_text()
     assert "chown root:logfilter /opt/logfilter /etc/logfilter" in docs
+
+
+def test_systemd_units_extended_sandboxing(repo_root):
+    units = sorted((repo_root / "systemd").glob("logfilter-*.service"))
+    assert units, "expected logfilter systemd service units"
+    for unit in units:
+        text = unit.read_text()
+        for directive in SANDBOX_DIRECTIVES:
+            assert directive in text, "%s missing %s" % (unit.name, directive)
+        assert "User=logfilter" in text
+        assert "ReadWritePaths=/srv/logfilter" in text
 
 
 def test_hsts_when_tls_enabled(client, api_mod, tmp_path, monkeypatch):

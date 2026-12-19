@@ -1,9 +1,10 @@
-"""LF-05: scorer log sanitization, ingest body cap, and key cardinality LRU."""
+"""LF-05: scorer/backfill log sanitization, ingest body cap, and key cardinality LRU."""
 import json
 import threading
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
+import logfilter.api as api
 import logfilter.scorer as scorer
 
 
@@ -25,6 +26,36 @@ def test_syslog_fmt_strips_crlf_and_controls():
     assert "INJECT" in line  # sanitized onto the same record, not a new syslog line
     body = line[:-1]
     assert "\n" not in body
+
+
+def test_backfill_syslog_strips_crlf_and_controls_in_msg_and_host():
+    line = api.format_backfill_syslog(
+        20 * 8 + 3,
+        "2026-12-19T12:00:00.000000Z\nINJECT-TS",
+        "fw-edge-01\r\nbad\x00host\x7f",
+        "INC-1\nspoof",
+        "job\rid",
+        1,
+        "3\n4",
+        "raw\nfile.log",
+        "hello\nworld\r\ninjected\x00tail\x1f\x7f",
+    )
+    assert line.endswith("\n")
+    assert line.count("\n") == 1
+    assert "\r" not in line
+    assert "\x00" not in line
+    assert "\x1f" not in line
+    assert "\x7f" not in line
+    body = line[:-1]
+    assert "\n" not in body
+    assert "INJECT-TS" in body
+    assert "fw-edge-01" in body
+    assert "hello world" in body
+    # HOSTNAME sits immediately before APP-NAME and must stay a single printable field
+    hostname = body.split(" logfilter-backfill ", 1)[0].rsplit(" ", 1)[1]
+    assert hostname == "fw-edge-01__bad_host_"
+    assert " " not in hostname
+    assert all(33 <= ord(ch) <= 126 for ch in hostname)
 
 
 def test_ingest_rejects_oversized_body():

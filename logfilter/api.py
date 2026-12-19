@@ -352,8 +352,31 @@ def record(job, fname, t, host, msg, kv):
     return r
 
 
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def sanitize_syslog_text(v):
+    """Strip CR/LF and other control characters so RFC 5424 records cannot be split or injected."""
+    return _CTRL.sub(" ", str(v if v is not None else ""))
+
+
 def sd(v):
-    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("]", "\\]")
+    s = sanitize_syslog_text(v)
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("]", "\\]")
+
+
+def format_backfill_syslog(pri, timestamp, host, incident_id, job_id, seq, total, filename, msg):
+    """RFC 5424 backfill record with control characters removed from every interpolated field."""
+    return ("<%d>1 %s %s logfilter-backfill - backfill [incident@32473 id=\"%s\" job=\"%s\" seq=\"%d\" total=\"%s\" file=\"%s\"] %s\n" % (
+        pri,
+        sanitize_syslog_text(timestamp),
+        re.sub(r"[^!-~]", "_", sanitize_syslog_text(host))[:255] or "-",
+        sd(incident_id),
+        sd(job_id),
+        seq,
+        sd(total),
+        sd(filename),
+        sanitize_syslog_text(msg)))
 
 
 def save_job(job):
@@ -449,9 +472,9 @@ def run_job(job):
                         _append(sink, sink_buf)
                     if sock:
                         sev = SEV.get(str(kv.get("level", "")).lower(), 6)
-                        sock.sendall(("<%d>1 %s %s logfilter-backfill - backfill [incident@32473 id=\"%s\" job=\"%s\" seq=\"%d\" total=\"%s\" file=\"%s\"] %s\n" % (
-                            20 * 8 + sev, rec["@timestamp"], host, sd(job["incident_id"]), job["job_id"], matched,
-                            job.get("expected_total", "-"), sd(f["name"]), msg.replace("\n", " "))).encode("utf-8", "replace"))
+                        sock.sendall(format_backfill_syslog(
+                            20 * 8 + sev, rec["@timestamp"], host, job["incident_id"], job["job_id"], matched,
+                            job.get("expected_total", "-"), f["name"], msg).encode("utf-8", "replace"))
                         # rate limit (EPS)
                         ahead = matched / max(req.rate_eps, 1) - (time.time() - t_start)
                         if ahead > 0:
