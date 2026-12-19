@@ -891,11 +891,12 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
             raise HTTPException(429, "rate limit %d stats requests/min" % limit)
         dq.append(now)
     data = None
-    with STATS_LOCK:
-        hit = STATS_CACHE.get(key)
-        if hit and now - hit[0] < CFG["stats_cache_secs"]:
-            STATS_CACHE.move_to_end(key)
-            data = hit[1]
+    if not full:
+        with STATS_LOCK:
+            hit = STATS_CACHE.get(key)
+            if hit and now - hit[0] < CFG["stats_cache_secs"]:
+                STATS_CACHE.move_to_end(key)
+                data = hit[1]
     if data is None:
         try:
             p = subprocess.run(args, capture_output=True, text=True, timeout=90, check=True)
@@ -905,6 +906,9 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
         with STATS_LOCK:
             STATS_CACHE[key] = (time.time(), data)
             STATS_CACHE.move_to_end(key)
+            if full:
+                inc_key = json.dumps([("--incremental" if x == "--full-recompute" else x) for x in args])
+                STATS_CACHE.pop(inc_key, None)
             max_entries = int(CFG.get("stats_cache_max", STATS_CACHE_MAX))
             while len(STATS_CACHE) > max_entries:
                 STATS_CACHE.popitem(last=False)

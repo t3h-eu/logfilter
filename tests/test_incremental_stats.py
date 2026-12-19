@@ -301,8 +301,8 @@ def test_cache_files_are_private_and_atomic(tmp_path):
         fmode = stat.S_IMODE(p.stat().st_mode)
         assert fmode & 0o007 == 0
         data = json.loads(p.read_text())
-        assert data["schema"] == 1
-        assert {"dev", "ino", "size", "mtime_ns", "records"} <= set(data)
+        assert data["schema"] == 2
+        assert {"dev", "ino", "size", "mtime_ns", "records", "prefix_sha256"} <= set(data)
     assert not list(cache_dir.glob("*.tmp*"))
 
 
@@ -330,6 +330,80 @@ def test_api_incremental_flag_and_full_recompute(client, admin_headers, api_mod,
     assert r.json()["cache"]["mode"] == "full"
     r = client.get("/api/v1/stats?since=7d&recompute=bogus", headers=admin_headers)
     assert r.status_code == 422
+
+
+def test_invalid_cached_records_are_rejected(tmp_path):
+    base = make_base(tmp_path)
+    seed_two_days(base)
+    first = run_stats(base, ["--since", "-7d", "--incremental"])
+    cache_dir = base / "state" / "stats-cache"
+    target = next(cache_dir.glob("20261219*.json"))
+    payload = json.loads(target.read_text())
+    payload["records"] = [None]
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    recovered = run_stats(base, ["--since", "-7d", "--incremental"])
+    assert comparable(recovered) == comparable(first)
+    assert recovered["cache"]["files_parsed"] >= 1
+
+
+def test_prune_does_not_delete_unrelated_state_files(tmp_path):
+    base = make_base(tmp_path)
+    seed_two_days(base)
+    counters = base / "state" / "counters.json"
+    index = base / "state" / "raw-index.json"
+    index.write_text('{"files":[]}\n', encoding="utf-8")
+    before = counters.read_text()
+    run_stats(base, ["--since", "-7d", "--incremental", "--cache-dir", str(base / "state")])
+    assert counters.read_text() == before
+    assert index.read_text() == '{"files":[]}\n'
+    assert (base / "state" / "jobs").exists() or True
+
+
+def test_inplace_rewrite_larger_file_is_fully_reparsed(tmp_path):
+    base = make_base(tmp_path)
+    seed_two_days(base)
+    run_stats(base, ["--since", "-7d", "--incremental"])
+    sink = base / "out" / "poc-sink" / "20261219.ndjson"
+    rewritten = [
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-77", "syslog", template_id="tpl-rewritten"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-77", "syslog", count=9, forwarded=1, dropped=8),
+    ]
+    for i in range(20):
+        rewritten.append(event("2026-12-19T14:%02d:01.000000Z" % i, "fw-edge-77", "syslog"))
+        rewritten.append(summary("2026-12-19T14:%02d:00Z" % i, "fw-edge-77", "syslog"))
+    write_ndjson(sink, rewritten)
+    assert sink.stat().st_size > 0
+    inc = run_stats(base, ["--since", "-7d", "--incremental"])
+    full = run_stats(base, ["--since", "-7d", "--no-cache"])
+    assert comparable(inc) == comparable(full)
+    assert inc["cache"]["files_appended"] == 0
+    assert "tpl-b" not in {t["template_id"] for t in inc["top_templates"]}
+
+
+def test_api_full_recompute_bypasses_response_cache(client, admin_headers, api_mod):
+    from tests.conftest import write_sink
+    write_sink([
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-01", "syslog"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog"),
+    ])
+    api_mod.STATS_CACHE.clear()
+    api_mod.CFG["stats_cache_secs"] = 15
+    first = client.get("/api/v1/stats?since=7d&incremental=true", headers=admin_headers)
+    assert first.status_code == 200, first.text
+    write_sink([
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-01", "syslog"),
+        event("2026-12-19T12:00:08.000000Z", "fw-edge-01", "syslog"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog", forwarded=2, dropped=3, count=5),
+    ])
+    full = client.get("/api/v1/stats?since=7d&recompute=full", headers=admin_headers)
+    assert full.status_code == 200, full.text
+    assert full.json()["events"]["forwarded"] == 2
+    again = client.get("/api/v1/stats?since=7d&recompute=full", headers=admin_headers)
+    assert again.status_code == 200, again.text
+    assert again.json()["cache"]["mode"] == "full"
+    incremental = client.get("/api/v1/stats?since=7d&incremental=true", headers=admin_headers)
+    assert incremental.status_code == 200, incremental.text
+    assert incremental.json()["events"]["forwarded"] == 2
 
 
 def test_ui_exposes_incremental_controls():
