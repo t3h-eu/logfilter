@@ -7,7 +7,7 @@
 - **Dynamic "Video Baseline" Anomaly Detection (EWMA z-score):** Groups incoming syslog and NDJSON events into 60-second tumbling windows per `(source, host)`, computes feature vectors (event count, per-template counts, unique src/dst IPs & ports), and compares each window against an online EWMA baseline. Normal repetitive traffic is summarized into one record per window; spikes, new templates, and unexpected silence trigger anomaly forwarding.
 - **Immediate Critical & Allowlist Pass-Through:** Critical severities (`emerg`..`err`), security/VPN/HA/audit messages, and configurable regex rules (e.g. SSH auth) bypass batching and are forwarded immediately.
 - **Lightweight SIEM Web Dashboard & Live SSE Heatmap:** Single-page web UI (`/ui/index.html`) with dark/light themes, strict CSP, EPS KPIs, event/anomaly inspector, and a live `<canvas>` per-host 60s heatmap streamed over Server-Sent Events (`GET /api/v1/heatmap/stream`) with automatic polling fallback.
-- **Multi-Tenant Scopes:** Server-side host and source filtering via `tenants.json` using trusted reverse-proxy identity headers (`X-Remote-User`), Bearer tokens (SHA-256 hashed), or trusted client IPs.
+- **Multi-Tenant Scopes:** Server-side host and source filtering via `tenants.json` (non-empty dimensions combine with AND; empty restricted scopes fail closed) using trusted reverse-proxy identity headers (`X-Remote-User` plus a required proxy key), Bearer tokens (SHA-256 hashed), or trusted client IPs.
 - **On-Demand Raw Archive Backfill:** Optional REST API (`/api/v1/incidents/{id}/backfill`) that reads historical raw logs (plain or `.xz`) from a central archive server over a restricted SSH forced command (`logfilter-export`) with preview guardrails, rate limiting, and audit logging.
 - **Zero-Dependency Core:** `scorer.py`, `indexer.py`, and all CLI/maintenance scripts (`logfilter-stats`, `logfilter-handoff`, `logfilter-json-intake`, `logfilter-prune`, `logfilter-export`) use only the Python standard library. Only `api.py` requires FastAPI/Uvicorn/Pydantic.
 
@@ -52,8 +52,8 @@ flowchart LR
 | --- | --- | --- |
 | **OS** | Linux (x86_64 or arm64) | Tested on Rocky Linux 9 / RHEL 9, Debian 12/13, Ubuntu 24.04+ |
 | **Python** | **Python 3.11+** (3.12 recommended) | Required for native systemd install; bundled in Docker image |
-| **Python packages** | `fastapi`, `uvicorn[standard]`, `pydantic` | See [`requirements.txt`](requirements.txt) & [`pyproject.toml`](pyproject.toml); only needed by `api.py` |
-| **Vector** | **Vector >= 0.40** | Installed natively or via `timberio/vector:0.44.0-alpine` in Docker |
+| **Python packages** | `fastapi`, `uvicorn[standard]`, `pydantic`, `starlette`, `h11`, `google-re2`, `regex` | Install from hashed [`requirements.lock`](requirements.lock); only needed by `api.py` |
+| **Vector** | **Vector >= 0.40** | Installed natively or via digest-pinned `timberio/vector:0.64.0-alpine` in Docker |
 | **Docker** *(optional)* | Docker Engine >= 24 + Docker Compose v2 | Only for containerized deployment |
 | **Optional tools** | `rsyslog`, `openssh-client`, `xz-utils` | Needed for local syslog sink and remote archive backfill |
 
@@ -61,8 +61,8 @@ flowchart LR
 - **CPU / RAM:** 2 vCPU, 2–4 GB RAM (handles thousands of EPS comfortably; systemd units cap scorer at 2 GB, API at 1 GB, Vector at 1 GB).
 - **Disk:** 20 GB minimum (50–200 GB recommended depending on retention; `logfilter-prune` enforces 80% soft / 90% hard disk caps).
 - **Network Ports:**
-  - `5514/tcp` — Syslog ingest (Vector).
-  - `8443/tcp` — Web dashboard, REST API & SSE heatmap (`logfilter-api`).
+  - `5514/tcp` — Syslog ingest (Vector). Firewall this port to known senders; do not expose it publicly.
+  - `8443/tcp` — Web dashboard, REST API & SSE heatmap (`logfilter-api`). Docker Compose binds this to `127.0.0.1` by default.
   - `9600/tcp` — Internal HTTP ingest between Vector and `logfilter-scorer` (loopback / Docker internal network only).
   - `1514/tcp` *(optional)* — Outbound RFC 5424 syslog target (external SIEM or local rsyslog sink).
   - `9598/tcp` *(optional)* — Vector Prometheus metrics (loopback only).
@@ -84,11 +84,11 @@ flowchart LR
    ```bash
    printf '<131>1 %s test-host sshd - - - Failed password for invalid user admin from 192.0.2.55 port 51234 ssh2\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | nc -q 1 127.0.0.1 5514
    ```
-4. Open the dashboard in your browser:
-   - **http://localhost:8443**
-   - Check health: `curl http://localhost:8443/health`
+4. Check health and open the dashboard:
+   - `curl http://127.0.0.1:8443/health` returns `{"status":"ok"}`.
+   - The API is published on **http://127.0.0.1:8443**. Docker NATs the client address, so create a Bearer token (see [`docs/configuration.md`](docs/configuration.md)) or, on a trusted workstation only, set `LOGFILTER_OPEN_READ_FROM=*` in `.env`.
 
-> **Security note:** `.env.example` sets `LOGFILTER_OPEN_READ_FROM=*` so you can explore the dashboard immediately on localhost. Before exposing LogFilter to a network, restrict `LOGFILTER_OPEN_READ_FROM` to trusted IPs or configure Bearer tokens / a trusted reverse proxy (see [`docs/configuration.md`](docs/configuration.md)).
+> **Security note:** `.env.example` defaults `LOGFILTER_OPEN_READ_FROM` to `127.0.0.1,::1` and Compose binds the API to localhost. Firewall `5514/tcp` to intended syslog senders. Configure Bearer tokens or a trusted reverse proxy before exposing LogFilter (see [`docs/configuration.md`](docs/configuration.md) and [`docs/install-docker.md`](docs/install-docker.md)).
 
 For detailed Docker setup (TLS, reverse proxy, custom configs, backups), see **[docs/install-docker.md](docs/install-docker.md)**.
 

@@ -9,4 +9,6 @@ UMask=0027
 ExecStart=/opt/logfilter/venv/bin/python3 /usr/local/sbin/logfilter-handoff
 NoNewPrivileges=yes
 ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 ReadWritePaths=/srv/logfilter

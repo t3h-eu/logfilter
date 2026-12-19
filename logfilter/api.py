@@ -11,9 +11,18 @@ Guardrails: dry_run preview, confirm=true for live runs, preview mandatory for w
 query hash) and a live run without preview stops at 10 000 matches, max 7 d window, max_events cap,
 rate_eps for syslog, 1 job at a time, 10 requests/min/token, audit log.
 """
-import asyncio, base64, collections, datetime as dt, fnmatch, gzip, hashlib, hmac, json, os, queue, re, shlex, signal, socket, subprocess
+import asyncio, base64, collections, datetime as dt, fnmatch, gzip, hashlib, hmac, json, os, queue, re, shlex, signal, socket, stat, subprocess
 import syslog, threading, time, uuid
 from typing import List, Optional
+
+try:
+    import re2 as _re2
+except ImportError:  # pragma: no cover - optional linear-time engine
+    _re2 = None
+try:
+    import regex as _regex
+except ImportError:  # pragma: no cover
+    _regex = None
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -30,7 +39,9 @@ CFG = {"listen": "0.0.0.0", "port": 8443, "base": "/srv/logfilter",
        "sample_lines": 5, "stop_after_secs": 600,
        "open_read_from": ["127.0.0.1", "::1"],
        "ui_dir": _DEFAULT_UI if os.path.isdir(_DEFAULT_UI) else "/opt/logfilter/ui",
-       "stats_cache_secs": 15, "events_scan_bytes": 32 * 1024 * 1024,
+       "stats_cache_secs": 15, "stats_cache_max": 64, "stats_req_per_min": 30,
+       "events_scan_bytes": 32 * 1024 * 1024,
+       "regex_timeout_secs": 0.05, "backfill_job_timeout_secs": 600,
        "tenants_file": "/etc/logfilter/tenants.json",
        "archive_ssh_host": "", "archive_ssh_port": 22, "archive_ssh_user": "logread",
        "archive_ssh_key": "/etc/logfilter/logread_ed25519",
@@ -72,7 +83,9 @@ SSH = (["ssh", "-i", CFG["archive_ssh_key"], "-p", str(CFG["archive_ssh_port"]),
         "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={CFG['archive_known_hosts']}",
         "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30",
         f"{CFG['archive_ssh_user']}@{CFG['archive_ssh_host']}"] if CFG.get("archive_ssh_host") else None)
-INCIDENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+INCIDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+GLOB_META = re.compile(r"[*?[]")
+SECRET_MODE = 0o600
 KV_RE = re.compile(r'(\w+)=("([^"]*)"|\S+)')
 SEV = {"emerg": 0, "emergency": 0, "alert": 1, "crit": 2, "critical": 2, "err": 3, "error": 3, "warning": 4,
        "warn": 4, "notice": 5, "info": 6, "information": 6, "debug": 7}
@@ -80,7 +93,69 @@ JOBS = {}
 JOBQ = queue.Queue()
 LOCK = threading.Lock()
 RATE = collections.defaultdict(collections.deque)
+STATS_RATE = collections.defaultdict(collections.deque)
 syslog.openlog("logfilter-api", 0, syslog.LOG_LOCAL4)
+
+
+def warn_secret_perms(path, kind):
+    """Warn when a secret file is more permissive than 0600. Returns True if the file is usable."""
+    if not path or not os.path.exists(path):
+        return True
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return True
+    if mode & 0o077:
+        msg = "%s %s has mode %04o; expected 0600" % (kind, path, mode)
+        try:
+            syslog.syslog(syslog.LOG_WARNING, msg)
+        except OSError:
+            pass
+        print("logfilter-api: WARNING: " + msg, flush=True)
+        if mode & 0o004:
+            return False
+    return True
+
+
+def compile_filter_regex(pattern):
+    """Compile a user regex with a linear-time engine (RE2) or regex with timeout fallback."""
+    if not pattern:
+        return None
+    if _re2 is not None:
+        return ("re2", _re2.compile(pattern))
+    if _regex is not None:
+        return ("regex", _regex.compile(pattern))
+    raise RuntimeError("no safe regex engine available (install google-re2 or regex)")
+
+
+def regex_search(compiled, text):
+    if not compiled:
+        return True
+    kind, rx = compiled
+    if kind == "re2":
+        return rx.search(text) is not None
+    try:
+        return rx.search(text, timeout=float(CFG.get("regex_timeout_secs", 0.05))) is not None
+    except Exception:
+        return False
+
+
+def is_glob(pat):
+    return bool(GLOB_META.search(pat or ""))
+
+
+def host_in_scope(host, hosts, host_globs):
+    h = str(host or "").lower()
+    exact, globs = set(), []
+    for item in list(hosts or []) + list(host_globs or []):
+        s = str(item).lower()
+        if is_glob(s):
+            globs.append(s)
+        else:
+            exact.add(s)
+    if not exact and not globs:
+        return None
+    return h in exact or any(fnmatch.fnmatchcase(h, g) for g in globs)
 
 
 def utcnow():
@@ -88,9 +163,13 @@ def utcnow():
 
 
 def load_tokens():
-    if not CFG.get("tokens") or not os.path.exists(CFG["tokens"]):
+    path = CFG.get("tokens")
+    if not path or not os.path.exists(path):
         return {}
-    with open(CFG["tokens"]) as f:
+    if not warn_secret_perms(path, "api_tokens.json"):
+        audit(event="secret_perms", path=path, why="world-readable api_tokens.json refused")
+        return {}
+    with open(path) as f:
         return {t["sha256"].lower(): t for t in json.load(f).get("tokens", [])}
 
 
@@ -153,12 +232,14 @@ def client(request: Request, authorization: Optional[str] = Header(None)):
         if len(dq) >= CFG["req_per_min"]:
             raise HTTPException(429, "rate limit %d requests/min" % CFG["req_per_min"])
         dq.append(now)
-    if tok.get("tenant"):
-        t = tenants()["tenants"].get(tok["tenant"]) or {}
-        if not t.get("allow_backfill"):
-            audit(event="auth_denied", ip=ip, path=request.url.path, why="tenant without backfill")
-            raise HTTPException(403, "forbidden")
-    return {"id": tok["id"], "scopes": tok.get("scopes", []), "ip": ip}
+    ten = tenants()
+    tname = tok.get("tenant") or ten.get("admin_tenant", "admin")
+    t = ten.get("tenants", {}).get(tname) or {}
+    if not t.get("allow_backfill"):
+        audit(event="auth_denied", ip=ip, path=request.url.path, why="tenant without backfill")
+        raise HTTPException(403, "forbidden")
+    return {"id": tok["id"], "scopes": tok.get("scopes", []), "ip": ip, "tenant": tname,
+            "admin": bool(t.get("all"))}
 
 
 def utc(t):
@@ -215,7 +296,7 @@ def prefilter(flt):
 class Matcher:
     def __init__(self, flt, t0, t1):
         self.f, self.t0, self.t1 = flt, t0, t1
-        self.rx = re.compile(flt.regex) if flt.regex else None
+        self.rx = compile_filter_regex(flt.regex) if flt.regex else None
         self.sevmax = SEV.get(flt.severity_min.lower()) if flt.severity_min else None
 
     def match(self, line):
@@ -253,7 +334,7 @@ class Matcher:
             lvl = SEV.get(str(kv.get("level", "")).lower())
             if lvl is None or lvl > self.sevmax:
                 return None
-        if self.rx and not self.rx.search(msg):
+        if self.rx and not regex_search(self.rx, msg):
             return None
         return (t, host, msg, kv)
 
@@ -319,8 +400,11 @@ def run_job(job):
     samples = []
     sink_buf = []
     t_start = time.time()
+    job_timeout = float(CFG.get("backfill_job_timeout_secs", 600))
     try:
         for f in files:
+            if time.time() - t_start > job_timeout:
+                raise TimeoutError("backfill job exceeded %d s" % int(job_timeout))
             cmd = SSH + ["stream", shlex.quote(f["name"])] + (["--fixed", shlex.quote(pre)] if pre else [])
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             job["_proc"] = p
@@ -330,6 +414,8 @@ def run_job(job):
                     job["bytes_read"] = job.get("bytes_read", 0) + len(raw)
                     if job.get("_cancel"):
                         raise InterruptedError
+                    if time.time() - t_start > job_timeout:
+                        raise TimeoutError("backfill job exceeded %d s" % int(job_timeout))
                     line = raw.decode("utf-8", "replace").rstrip("\n")
                     r = m.match(line)
                     if r is None:
@@ -413,6 +499,9 @@ def run_job(job):
     except PermissionError as e:
         job["status"] = "failed"
         job["error"] = str(e)
+    except TimeoutError as e:
+        job["status"] = "failed"
+        job["error"] = str(e)
     except Exception as e:  # noqa
         job["status"] = "failed"
         job["error"] = repr(e)[:500]
@@ -456,6 +545,20 @@ app = FastAPI(title="LogFilter API", version="0.1.0", docs_url=None, redoc_url=N
               openapi_url=None)
 
 
+def tls_configured():
+    cert, key = CFG.get("tls_cert"), CFG.get("tls_key")
+    return bool(cert and key and os.path.exists(cert) and os.path.exists(key))
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    if tls_configured() or request.url.scheme == "https":
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return resp
+
+
 def health_body():
     try:
         idx = load_index()
@@ -475,27 +578,21 @@ def health_body():
             "running": [j["job_id"] for j in JOBS.values() if j["status"] in ("scanning", "sending")]}
 
 
-def health_for(request):
-    if peer(request) in tenants().get("trusted_proxies", []):
-        return {"status": "ok"}
-    return health_body()
-
-
 @app.get("/health")
-def health(request: Request):
-    return health_for(request)
+def health():
+    return {"status": "ok"}
 
 
 @app.get("/api/v1/health")
-def health_v1(request: Request):
-    return health_for(request)
+def health_v1():
+    return {"status": "ok"}
 
 
 # ---------------------------------------------------------------------------------------------
 # Read-only dashboard (Lightweight SIEM SPA) + "multitenant-like" scopes (/etc/logfilter/tenants.json).
 # Identity per request (viewer()):
-#   1. peer in trusted_proxies (e.g. Nginx/NPM reverse proxy): proxy key header must match
-#      proxy_key_sha256 (when set), user from user_headers (X-Remote-User = NPM access list $remote_user);
+#   1. peer in trusted_proxies (e.g. Nginx/NPM reverse proxy): proxy_key_sha256 is required and the
+#      proxy key header must match; user from user_headers (default X-Remote-User);
 #      missing or unknown user -> 403 (default deny). Bearer tokens are not accepted from proxies.
 #   2. valid bearer token -> its tenant (token field "tenant", default admin_tenant).
 #   3. peer in open_read_from (tenants.json, else CFG; supports '*' for local/dev setups) -> admin_tenant.
@@ -504,8 +601,9 @@ def health_v1(request: Request):
 # /api/v1/jobs/*) still needs a bearer token (client()) and a tenant with allow_backfill.
 # ---------------------------------------------------------------------------------------------
 STATS_WINDOWS = {"15m": "-15m", "1h": "-1h", "6h": "-6h", "24h": "-24h", "7d": "-7d"}
-STATS_CACHE = {}
+STATS_CACHE = collections.OrderedDict()
 STATS_LOCK = threading.Lock()
+STATS_CACHE_MAX = 64
 SINK_RE = re.compile(r"^\d{8}\.ndjson(\.gz)?$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._:@*-]{1,128}$")
 EVENT_REASONS = {"critical", "anomaly", "allowlist", "summary", "incident_backfill"}
@@ -514,6 +612,7 @@ STATUS_UNITS = CFG.get("status_units", ["vector", "logfilter-scorer", "logfilter
                 "logfilter-json-intake.timer"])
 _TEN = {"mtime": None, "data": None}
 TENANTS_DEFAULT = {"trusted_proxies": [], "user_headers": ["X-Remote-User"], "admin_tenant": "admin",
+                   "proxy_key_sha256": None,
                    "tenants": {"admin": {"label": "Admin", "all": True, "allow_status": True,
                                          "allow_backfill": True}}, "users": {}}
 
@@ -564,13 +663,14 @@ def basic_user(authorization):
 def viewer(request: Request, authorization: Optional[str] = Header(None)):
     ip, ten = peer(request), tenants()
     if ip in ten.get("trusted_proxies", []):
-        want = ten.get("proxy_key_sha256")
-        if want:
-            got = request.headers.get(ten.get("proxy_key_header", "X-Logfilter-Proxy-Key"), "")
-            if not hmac.compare_digest(hashlib.sha256(got.encode()).hexdigest(), want.lower()):
-                deny(request, 403, "proxy key mismatch")
+        want = (ten.get("proxy_key_sha256") or "").strip()
+        if not want:
+            deny(request, 403, "proxy_key_sha256 required for trusted proxies")
+        got = request.headers.get(ten.get("proxy_key_header", "X-Logfilter-Proxy-Key"), "")
+        if not hmac.compare_digest(hashlib.sha256(got.encode()).hexdigest(), want.lower()):
+            deny(request, 403, "proxy key mismatch")
         user = None
-        for h in ten.get("user_headers", []):
+        for h in ten.get("user_headers") or ["X-Remote-User"]:
             v = request.headers.get(h, "").strip()
             if v:
                 user = v
@@ -626,8 +726,13 @@ def split_names(s):
 def match(scope, hosts, sources, host, source):
     h, s = str(host or "").lower(), str(source or "")
     if scope is not None:
-        if not (h in {x.lower() for x in scope["hosts"]} or s in scope["sources"]
-                or any(fnmatch.fnmatchcase(h, x.lower()) for x in scope["host_globs"])):
+        host_ok = host_in_scope(h, scope.get("hosts"), scope.get("host_globs"))
+        srcs = list(scope.get("sources") or [])
+        if host_ok is None and not srcs:
+            return False  # all:false with empty scope -> fail closed
+        if host_ok is False:
+            return False
+        if srcs and s not in srcs:
             return False
     if hosts and h not in {x.lower() for x in hosts}:
         return False
@@ -743,18 +848,36 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
     for x in sl:
         args += ["--source", x]
     key = json.dumps(args)
+    vid = v.get("user") or v.get("tenant") or "anon"
+    now = time.time()
+    with LOCK:
+        dq = STATS_RATE[vid]
+        while dq and dq[0] < now - 60:
+            dq.popleft()
+        limit = int(CFG.get("stats_req_per_min", 30))
+        if len(dq) >= limit:
+            raise HTTPException(429, "rate limit %d stats requests/min" % limit)
+        dq.append(now)
+    data = None
     with STATS_LOCK:
         hit = STATS_CACHE.get(key)
-        if hit and time.time() - hit[0] < CFG["stats_cache_secs"]:
+        if hit and now - hit[0] < CFG["stats_cache_secs"]:
+            STATS_CACHE.move_to_end(key)
             data = hit[1]
-        else:
-            try:
-                p = subprocess.run(args, capture_output=True, text=True, timeout=90, check=True)
-                data = json.loads(p.stdout)
-            except (subprocess.SubprocessError, ValueError, OSError) as e:
-                raise HTTPException(502, "logfilter-stats failed: %s" % type(e).__name__)
+    if data is None:
+        try:
+            p = subprocess.run(args, capture_output=True, text=True, timeout=90, check=True)
+            data = json.loads(p.stdout)
+        except (subprocess.SubprocessError, ValueError, OSError) as e:
+            raise HTTPException(502, "logfilter-stats failed: %s" % type(e).__name__)
+        with STATS_LOCK:
             STATS_CACHE[key] = (time.time(), data)
-            for k in [k for k, (t, _d) in STATS_CACHE.items() if time.time() - t > 300]:
+            STATS_CACHE.move_to_end(key)
+            max_entries = int(CFG.get("stats_cache_max", STATS_CACHE_MAX))
+            while len(STATS_CACHE) > max_entries:
+                STATS_CACHE.popitem(last=False)
+            stale = [k for k, (t, _d) in STATS_CACHE.items() if time.time() - t > 300]
+            for k in stale:
                 STATS_CACHE.pop(k, None)
     data = dict(data)
     if not v["all"]:
@@ -1137,7 +1260,7 @@ async def heatmap_stream(request: Request, minutes: int = Query(60, ge=15, le=18
 @app.post("/api/v1/incidents/{incident_id}/backfill", status_code=202)
 def backfill(incident_id: str, req: BackfillReq, request: Request, c=Depends(client)):
     if not INCIDENT_RE.match(incident_id):
-        raise HTTPException(422, "incident_id must match ^[A-Za-z0-9._-]{1,64}$")
+        raise HTTPException(422, "incident_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     t0, t1 = utc(req.from_), utc(req.to)
     q = json.loads(req.model_dump_json(by_alias=True))
     qh = query_hash(incident_id, req)
@@ -1158,8 +1281,8 @@ def backfill(incident_id: str, req: BackfillReq, request: Request, c=Depends(cli
         deny(422, "output must be syslog and/or ndjson")
     if req.filter.regex:
         try:
-            re.compile(req.filter.regex)
-        except re.error as e:
+            compile_filter_regex(req.filter.regex)
+        except Exception as e:
             deny(422, "bad regex: %s" % e)
     if req.filter.severity_min and req.filter.severity_min.lower() not in SEV:
         deny(422, "unknown severity_min")
@@ -1179,7 +1302,8 @@ def backfill(incident_id: str, req: BackfillReq, request: Request, c=Depends(cli
     elif "preview" not in c["scopes"]:
         deny(403, "token has no 'preview' scope")
     job_id = uuid.uuid4().hex[:12]
-    job = {"job_id": job_id, "incident_id": incident_id, "client": c["id"], "dry_run": req.dry_run, "query": q,
+    job = {"job_id": job_id, "incident_id": incident_id, "client": c["id"], "tenant": c.get("tenant"),
+           "dry_run": req.dry_run, "query": q,
            "query_hash": qh, "status": "queued", "created": utcnow().isoformat(), "matched": 0, "sent": 0,
            "preview_job": preview_job["job_id"] if preview_job else None, "_req": req}
     if preview_job:
@@ -1192,10 +1316,22 @@ def backfill(incident_id: str, req: BackfillReq, request: Request, c=Depends(cli
     return {"job_id": job_id, "status": "queued", "dry_run": req.dry_run, "query_hash": qh}
 
 
+def job_visible(job, c):
+    if not job:
+        return False
+    if c.get("admin"):
+        return True
+    if job.get("client") == c.get("id"):
+        return True
+    if job.get("tenant") and job.get("tenant") == c.get("tenant"):
+        return True
+    return False
+
+
 @app.get("/api/v1/jobs/{job_id}")
 def get_job(job_id: str, c=Depends(client)):
     job = JOBS.get(job_id)
-    if not job:
+    if not job or not job_visible(job, c):
         raise HTTPException(404, "no such job")
     return {k: v for k, v in job.items() if not k.startswith("_")}
 
@@ -1203,9 +1339,9 @@ def get_job(job_id: str, c=Depends(client)):
 @app.delete("/api/v1/jobs/{job_id}")
 def cancel_job(job_id: str, c=Depends(client)):
     job = JOBS.get(job_id)
-    if not job:
+    if not job or not job_visible(job, c):
         raise HTTPException(404, "no such job")
-    if "send" not in c["scopes"] and job["client"] != c["id"]:
+    if "send" not in c["scopes"] and job["client"] != c["id"] and not c.get("admin"):
         raise HTTPException(403, "not your job")
     job["_cancel"] = True
     p = job.get("_proc")
@@ -1223,9 +1359,13 @@ def incident(incident_id: str, c=Depends(client)):
     if not INCIDENT_RE.match(incident_id):
         raise HTTPException(422, "bad incident_id")
     jobs = [{k: v for k, v in j.items() if not k.startswith("_") and k not in ("samples",)}
-            for j in JOBS.values() if j["incident_id"] == incident_id]
+            for j in JOBS.values() if j["incident_id"] == incident_id and job_visible(j, c)]
     rd = os.path.join(BASE, "out/ready/incidents")
-    outs = sorted(f for f in os.listdir(rd) if f.startswith(incident_id + "_")) if os.path.isdir(rd) else []
+    outs = []
+    if jobs and os.path.isdir(rd):
+        outs = sorted(f for f in os.listdir(rd) if f.startswith(incident_id + "_"))
+    if not jobs and not c.get("admin"):
+        raise HTTPException(404, "no such incident")
     return {"incident_id": incident_id, "jobs": jobs, "outputs": outs}
 
 
@@ -1247,10 +1387,15 @@ def load_jobs():
 
 
 if __name__ == "__main__":
+    warn_secret_perms(CFG.get("tokens"), "api_tokens.json")
+    warn_secret_perms(CFG.get("tls_key"), "tls_key")
+    warn_secret_perms(CFG.get("archive_ssh_key"), "archive_ssh_key")
     load_jobs()
     threading.Thread(target=worker, daemon=True).start()
     ssl_kw = {}
-    if CFG.get("tls_cert") and CFG.get("tls_key") and os.path.exists(CFG["tls_cert"]) and os.path.exists(CFG["tls_key"]):
+    if tls_configured():
+        if not warn_secret_perms(CFG["tls_key"], "tls_key"):
+            raise SystemExit("refusing to start: TLS private key is world-readable")
         ssl_kw = {"ssl_certfile": CFG["tls_cert"], "ssl_keyfile": CFG["tls_key"]}
     uvicorn.run(app, host=CFG["listen"], port=CFG["port"], **ssl_kw,
                 log_level="info", access_log=False, proxy_headers=False, server_header=False)

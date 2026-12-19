@@ -68,16 +68,34 @@ def make_filter(a):
         scope = json.loads(a.scope)
     if scope is not None and scope.get("all"):
         scope = None
-    hosts = {h.lower() for h in (scope or {}).get("hosts", [])}
-    globs = [x.lower() for x in (scope or {}).get("host_globs", [])]
-    srcs = set((scope or {}).get("sources", []))
+    raw_hosts = list((scope or {}).get("hosts", []) or [])
+    raw_globs = list((scope or {}).get("host_globs", []) or [])
+    srcs = set((scope or {}).get("sources", []) or [])
     nh = {h.lower() for h in (a.host or [])}
     ns = set(a.source or [])
 
+    def _is_glob(pat):
+        return any(ch in pat for ch in "*?[")
+
+    exact, globs = set(), []
+    for item in raw_hosts + raw_globs:
+        s = str(item).lower()
+        if _is_glob(s):
+            globs.append(s)
+        else:
+            exact.add(s)
+
     def ok(host, source):
         h, s = str(host or "").lower(), str(source or "")
-        if scope is not None and not (h in hosts or s in srcs or any(fnmatch.fnmatchcase(h, x) for x in globs)):
-            return False
+        if scope is not None:
+            host_dim = bool(exact or globs)
+            src_dim = bool(srcs)
+            if not host_dim and not src_dim:
+                return False  # all:false with empty scope -> fail closed
+            if host_dim and not (h in exact or any(fnmatch.fnmatchcase(h, x) for x in globs)):
+                return False
+            if src_dim and s not in srcs:
+                return False
         if nh and h not in nh:
             return False
         if ns and s not in ns:

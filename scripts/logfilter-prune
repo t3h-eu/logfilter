@@ -15,7 +15,7 @@ BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
 RETENTION_DAYS = [  # (dir, days) - most specific first
     ("out/poc-sink/syslog", 7), ("out/ready/incidents", 90), ("out/spool", 3), ("replay", 30),
     ("in/done", 14), ("out/archive", 30), ("out/ready", 30), ("out/poc-sink", 30), ("features", 90),
-    ("audit", 365), ("models/snapshots", 14),
+    ("audit", 365), ("models/snapshots", 14), ("state/jobs", 90),
 ]
 CAP_ORDER = ["replay", "in/done", "out/archive", "out/poc-sink", "features", "out/ready", "out/ready/incidents"]
 HIGH, LOW = 0.85, 0.75

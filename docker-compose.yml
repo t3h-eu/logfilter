@@ -4,6 +4,13 @@ services:
     container_name: logfilter-scorer
     command: ["python3", "/opt/logfilter/logfilter/scorer.py"]
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 2g
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     environment:
       LOGFILTER_BASE: /srv/logfilter
       LOGFILTER_SCORER_LISTEN: "0.0.0.0"
@@ -15,6 +22,9 @@ services:
     volumes:
       - logfilter-data:/srv/logfilter
       - ./config/scorer.json.example:/etc/logfilter/scorer.json:ro
+    networks:
+      - backend
+      - outbound
     healthcheck:
       test: ["CMD-SHELL", "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\",9600),2); s.close()'"]
       interval: 15s
@@ -22,9 +32,16 @@ services:
       retries: 3
 
   vector:
-    image: timberio/vector:0.44.0-alpine
+    image: timberio/vector:0.64.0-alpine@sha256:27d3b143120b514d456d5bb0efbce544971321cbefe158c57995506fe45608c7
     container_name: logfilter-vector
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 1g
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     depends_on:
       scorer:
         condition: service_healthy
@@ -34,22 +51,32 @@ services:
       - ./config/vector.docker.yaml:/etc/vector/vector.yaml:ro
       - logfilter-data:/srv/logfilter
       - vector-data:/var/lib/vector
+    networks:
+      - frontend
+      - backend
 
   api:
     build: .
     container_name: logfilter-api
     command: ["python3", "/opt/logfilter/logfilter/api.py"]
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 1g
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     depends_on:
       scorer:
         condition: service_healthy
     ports:
-      - "${LOGFILTER_API_PORT:-8443}:8443/tcp"
+      - "127.0.0.1:${LOGFILTER_API_PORT:-8443}:8443/tcp"
     environment:
       LOGFILTER_BASE: /srv/logfilter
       LOGFILTER_API_LISTEN: "0.0.0.0"
       LOGFILTER_API_PORT: "8443"
-      LOGFILTER_OPEN_READ_FROM: "${LOGFILTER_OPEN_READ_FROM:-*}"
+      LOGFILTER_OPEN_READ_FROM: "${LOGFILTER_OPEN_READ_FROM:-127.0.0.1,::1}"
       LOGFILTER_TLS_CERT: "${LOGFILTER_TLS_CERT:-}"
       LOGFILTER_TLS_KEY: "${LOGFILTER_TLS_KEY:-}"
       LOGFILTER_SYSLOG_HOST: "${LOGFILTER_SYSLOG_HOST:-}"
@@ -60,6 +87,9 @@ services:
       LOGFILTER_ARCHIVE_DIR: "${LOGFILTER_ARCHIVE_DIR:-/var/log/remote}"
     volumes:
       - logfilter-data:/srv/logfilter
+    networks:
+      - frontend
+      - outbound
     healthcheck:
       test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8443/health\", timeout=2)'"]
       interval: 15s
@@ -70,6 +100,13 @@ services:
     build: .
     container_name: logfilter-maintenance
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 512m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     depends_on:
       - scorer
     environment:
@@ -77,6 +114,8 @@ services:
       LOGFILTER_SPOOL_PREFIX: "${LOGFILTER_SPOOL_PREFIX:-logfilter}"
     volumes:
       - logfilter-data:/srv/logfilter
+    networks:
+      - backend
     command:
       - /bin/sh
       - -c
@@ -93,6 +132,12 @@ services:
           i=$$((i + 1))
           sleep 60
         done
+
+networks:
+  frontend:
+  backend:
+    internal: true
+  outbound:
 
 volumes:
   logfilter-data:

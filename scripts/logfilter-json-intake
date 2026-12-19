@@ -1,13 +1,29 @@
 #!/usr/bin/env python3
 """logfilter-json-intake - NDJSON input B housekeeping (runs every minute).
- 1. in/incoming/[<source>/]*.ndjson, unchanged for 30 s -> hardlink to in/done/<source>/YYYYmmdd/
+ 1. in/incoming/[<source>/]*.ndjson, unchanged for 30 s -> copy to in/done/<source>/YYYYmmdd/
     and atomic rename into in/json/<source>/ (Vector reads it there).
- 2. files dropped directly into in/json/<source>/ that have no archive link yet -> hardlink to in/done/.
-Vector removes the in/json link 300 s after EOF; the in/done link stays (retention 14 d, logfilter-prune).
+ 2. files dropped directly into in/json/<source>/ that have no archive copy yet -> copy to in/done/.
+Only regular files are accepted (symlinks and special files are rejected via os.lstat + S_ISREG).
+Vector removes the in/json file 300 s after EOF; the in/done copy stays (retention 14 d, logfilter-prune).
 """
-import datetime as dt, os, time
+import datetime as dt, os, shutil, stat, time
 
 BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
+SAFE_SRC = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+def is_regular(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def safe_source(name):
+    if not name or name in (".", "..") or any(ch not in SAFE_SRC for ch in name) or len(name) > 64:
+        return "default"
+    return name
 
 
 def done_dir(src):
@@ -16,42 +32,85 @@ def done_dir(src):
     return d
 
 
-def link(p, src):
+def already_archived(src, basename):
+    root = os.path.join(BASE, "in/done", src)
+    if not os.path.isdir(root):
+        return False
+    for dirpath, _, files in os.walk(root):
+        if basename in files or any(f.endswith("-" + basename) for f in files):
+            return True
+    return False
+
+
+def copy_regular(src_path, dst_path):
+    """Copy a regular file without following a symlink at src_path."""
+    fd = os.open(src_path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        tmp = dst_path + ".tmp"
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+        try:
+            with os.fdopen(fd, "rb") as inf, os.fdopen(out, "wb") as outf:
+                fd = None
+                out = None
+                shutil.copyfileobj(inf, outf)
+        finally:
+            if out is not None:
+                os.close(out)
+        os.replace(tmp, dst_path)
+        os.chmod(dst_path, 0o640)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def archive_copy(p, src):
     d = done_dir(src)
     dst = os.path.join(d, os.path.basename(p))
     if os.path.exists(dst):
         dst = os.path.join(d, "%d-%s" % (int(time.time()), os.path.basename(p)))
-    os.link(p, dst)
+    copy_regular(p, dst)
     return dst
 
 
 def main():
     now = time.time()
     inc = os.path.join(BASE, "in/incoming")
-    for root, _, files in os.walk(inc):
+    for root, dirs, files in os.walk(inc, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
         for f in files:
             if not f.endswith(".ndjson"):
                 continue
             p = os.path.join(root, f)
+            if not is_regular(p):
+                print("skip non-regular %s" % p)
+                continue
             rel = os.path.relpath(root, inc)
-            src = "default" if rel == "." else rel.split(os.sep)[0]
-            st = os.stat(p)
+            src = "default" if rel == "." else safe_source(rel.split(os.sep)[0])
+            st = os.lstat(p)
             if now - st.st_mtime < 30:
                 continue
-            link(p, src)
+            archive_copy(p, src)
             dstdir = os.path.join(BASE, "in/json", src)
             os.makedirs(dstdir, exist_ok=True)
             os.replace(p, os.path.join(dstdir, f))
             print("intake %s -> in/json/%s/" % (p, src))
     js = os.path.join(BASE, "in/json")
-    for root, _, files in os.walk(js):
+    for root, dirs, files in os.walk(js, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
         for f in files:
             p = os.path.join(root, f)
-            if not f.endswith(".ndjson") or os.stat(p).st_nlink > 1:
+            if not f.endswith(".ndjson") or not is_regular(p):
+                if f.endswith(".ndjson"):
+                    print("skip non-regular %s" % p)
                 continue
             rel = os.path.relpath(root, js)
-            src = "default" if rel == "." else rel.split(os.sep)[0]
-            print("archived %s -> %s" % (p, link(p, src)))
+            src = "default" if rel == "." else safe_source(rel.split(os.sep)[0])
+            if already_archived(src, f):
+                continue
+            print("archived %s -> %s" % (p, archive_copy(p, src)))
 
 
 if __name__ == "__main__":

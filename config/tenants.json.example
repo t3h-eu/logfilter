@@ -1,10 +1,10 @@
 {
   "trusted_proxies": ["192.0.2.50"],
   "open_read_from": ["127.0.0.1", "::1"],
-  "user_headers": ["X-Remote-User", "X-Forwarded-User"],
+  "user_headers": ["X-Remote-User"],
   "allow_basic_user_from_trusted_proxy": false,
   "proxy_key_header": "X-Logfilter-Proxy-Key",
-  "proxy_key_sha256": null,
+  "proxy_key_sha256": "REPLACE_WITH_SHA256_HEX_OF_YOUR_SHARED_PROXY_KEY",
   "admin_tenant": "admin",
   "tenants": {
     "admin": {
@@ -17,6 +17,7 @@
       "label": "Network Ops",
       "all": false,
       "hosts": ["fw-*", "sw-*", "router-*"],
+      "host_globs": [],
       "sources": ["syslog"],
       "allow_status": false,
       "allow_backfill": false

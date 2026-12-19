@@ -6,7 +6,7 @@ LogFilter acts as a **shadow-mode pre-filter and Lightweight SIEM**. It never mo
 
 1. **Ingest (Vector):**
    - **Syslog TCP (`:5514`)**: Accepts RFC 5424 and RFC 3164 messages (for example, via an rsyslog `omfwd` tee with a disk-assisted queue and `timeoutEnqueue="0"` so the central archive is never blocked).
-   - **NDJSON Files (`/srv/logfilter/in/json/<source>/*.ndjson`)**: Drop-in JSON logs moved from `in/incoming/` by `logfilter-json-intake` (archived as hardlinks in `in/done/` and removed by Vector 300 s after EOF).
+   - **NDJSON Files (`/srv/logfilter/in/json/<source>/*.ndjson`)**: Drop-in JSON logs moved from `in/incoming/` by `logfilter-json-intake` (regular files only; archived as copies in `in/done/` and removed by Vector 300 s after EOF).
 2. **Normalization & Template Enrichment (Vector VRL):**
    - Normalizes timestamps to UTC ISO-8601, extracts `host.name`, `event.severity`, `log.source`, and `message`.
    - Parses FortiGate key-value logs (`devname=` & `logid=`) into structured `.fg` fields and a semantic template (`fg/<type>/<subtype>/<action>/<level>/<logdesc>`).
@@ -35,7 +35,7 @@ LogFilter acts as a **shadow-mode pre-filter and Lightweight SIEM**. It never mo
 | --- | --- |
 | `in/incoming/` | Drop-in directory for external NDJSON producers |
 | `in/json/<source>/` | Active ingest directory watched by Vector |
-| `in/done/` | Hardlinked archive of ingested NDJSON files |
+| `in/done/` | Copied archive of ingested NDJSON files |
 | `out/poc-sink/` | Daily NDJSON files (current day plain, older days `.gz`) |
 | `out/spool/` | Open hourly spool files written by `scorer.py` |
 | `out/ready/` | Closed hourly `.ndjson.gz` + `.sha256` + `.manifest.json` packages |
