@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""logfilter-prune - retention and disk-usage soft/hard cap manager for LogFilter.
+
+Hard limit = ZFS refquota of mp0 (210 GiB; rootfs 16 GiB -> 226 GiB <= 230 GiB = 1/2 of PVEssd).
+Soft limit: usage > 85 % of the mp0 filesystem -> delete oldest files in the order
+replay -> in/done -> out/archive -> out/poc-sink -> features -> out/ready (non-incident)
+-> out/ready/incidents (last) until usage < 75 %. Time retention per directory first.
+Also keeps one gzip snapshot of models/baseline.json per day (models/snapshots, 14 days) and prints
+a baseline health line (keys, templates, stale keys) for the periodic check.
+  logfilter-prune --dry-run
+"""
+import argparse, gzip, json, os, sys, time
+
+BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
+RETENTION_DAYS = [  # (dir, days) - most specific first
+    ("out/poc-sink/syslog", 7), ("out/ready/incidents", 90), ("out/spool", 3), ("replay", 30),
+    ("in/done", 14), ("out/archive", 30), ("out/ready", 30), ("out/poc-sink", 30), ("features", 90),
+    ("audit", 365), ("models/snapshots", 14),
+]
+CAP_ORDER = ["replay", "in/done", "out/archive", "out/poc-sink", "features", "out/ready", "out/ready/incidents"]
+HIGH, LOW = 0.85, 0.75
+
+
+def files_under(d, exclude=()):
+    out = []
+    for root, dirs, fs in os.walk(d):
+        dirs[:] = [x for x in dirs if os.path.join(root, x) not in exclude]
+        for f in fs:
+            p = os.path.join(root, f)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            out.append((st.st_mtime, st.st_size, p))
+    return out
+
+
+def baseline_snapshot(base, now, dry_run):
+    """Daily gzip copy of the scorer baseline (only if it parses) + one health line."""
+    src = os.path.join(base, "models/baseline.json")
+    try:
+        with open(src, "rb") as f:
+            raw = f.read()
+        keys = json.loads(raw).get("keys", {})
+    except (OSError, ValueError) as e:
+        print("baseline: UNREADABLE %s" % e)
+        return
+    tpl = [len(k.get("tpl", {})) for k in keys.values()]
+    stale = sorted(n for n, k in keys.items() if now - k.get("last_seen", 0) > 7 * 86400)
+    print("baseline: %d keys, %d templates (max %d/key), %.0f KiB, age %ds, stale>7d %d%s" %
+          (len(keys), sum(tpl), max(tpl or [0]), len(raw) / 1024, now - os.path.getmtime(src), len(stale),
+           (" " + ",".join(stale[:10])) if stale else ""))
+    d = os.path.join(base, "models/snapshots")
+    dst = os.path.join(d, time.strftime("baseline-%Y%m%d.json.gz", time.gmtime(now)))
+    if os.path.exists(dst):
+        return
+    print("%s %s" % ("would write" if dry_run else "snapshot", dst))
+    if not dry_run:
+        os.makedirs(d, exist_ok=True)
+        tmp = dst + ".tmp"
+        with gzip.open(tmp, "wb", 6) as f:
+            f.write(raw)
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, dst)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--base", default=BASE)
+    a = ap.parse_args()
+    now = time.time()
+    act = "would delete" if a.dry_run else "deleted"
+    freed = 0
+    done = set()
+    # 1) time based retention
+    for rel, days in RETENTION_DAYS:
+        d = os.path.join(a.base, rel)
+        excl = tuple(os.path.join(a.base, r) for r, _ in RETENTION_DAYS if r != rel and r.startswith(rel + "/"))
+        for mt, sz, p in files_under(d, excl):
+            if p in done or mt > now - days * 86400:
+                continue
+            done.add(p)
+            print("%s (age > %dd): %s" % (act, days, p))
+            freed += sz
+            if not a.dry_run:
+                os.unlink(p)
+    # 2) size based soft cap
+    st = os.statvfs(a.base)
+    total = st.f_blocks * st.f_frsize
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize - (freed if a.dry_run else 0)
+    print("usage %.1f GiB of %.1f GiB (%.1f %%), soft cap %.0f %% -> %.0f %%" %
+          (used / 2**30, total / 2**30, 100 * used / total, HIGH * 100, LOW * 100))
+    if used > HIGH * total:
+        target = LOW * total
+        for rel in CAP_ORDER:
+            d = os.path.join(a.base, rel)
+            excl = tuple(os.path.join(a.base, r) for r in CAP_ORDER if r != rel and r.startswith(rel + "/"))
+            for mt, sz, p in sorted(files_under(d, excl)):
+                if used <= target:
+                    break
+                if p in done:
+                    continue
+                done.add(p)
+                print("%s (soft cap): %s" % (act, p))
+                used -= sz
+                if not a.dry_run:
+                    os.unlink(p)
+            if used <= target:
+                break
+        print("usage after: %.1f GiB (%.1f %%)" % (used / 2**30, 100 * used / total))
+    print("files %s: %d" % (act, len(done)))
+    baseline_snapshot(a.base, now, a.dry_run)
+
+
+if __name__ == "__main__":
+    main()

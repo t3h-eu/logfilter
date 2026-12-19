@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""logfilter-stats - on-demand statistics for LogFilter (Lightweight SIEM).
+
+Pre-filtering + dynamic-baseline anomaly detection (Vector -> logfilter-scorer) with RFC 5424
+syslog + NDJSON outputs and optional on-demand incident backfill (logfilter-api). This tool
+shows what the filter forwarded ("what the SIEM got").
+
+Reads the sink <LOGFILTER_BASE>/out/poc-sink/*.ndjson[.gz] (forwarded events + one summary record
+per closed 60 s window and source/host) and <LOGFILTER_BASE>/state/counters.json. Stdlib only.
+
+Usage:
+  logfilter-stats [--since SPEC] [--until SPEC] [--top N] [--json]
+                  [--host GLOB] [--source GLOB] [--tenant NAME]
+
+Examples:
+  logfilter-stats                          # last 1 hour
+  logfilter-stats --since -24h --top 20
+  logfilter-stats --since -1h --tenant network-ops --json
+"""
+import argparse, collections, datetime as dt, fnmatch, glob, gzip, json, math, os, re, sys
+
+BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
+TENANTS = os.environ.get("LOGFILTER_TENANTS_FILE", "/etc/logfilter/tenants.json")
+DIMS = {"source": ("log", "source"), "host": ("host", "name"), "severity": ("event", "severity"),
+        "reason": ("logfilter", "reason"), "incident": ("incident", "id"), "decision": ("logfilter", "decision")}
+
+
+def parse_time(s, now):
+    if s is None:
+        return None
+    m = re.fullmatch(r"-(\d+)([smhd])", s)
+    if m:
+        n, u = int(m.group(1)), m.group(2)
+        return now - dt.timedelta(**{({"s": "seconds", "m": "minutes", "h": "hours", "d": "days"})[u]: n})
+    t = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def ptime(s):
+    try:
+        return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def g(d, path):
+    for p in path:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(p)
+    return d
+
+
+def open_any(p):
+    return gzip.open(p, "rt", errors="replace") if p.endswith(".gz") else open(p, errors="replace")
+
+
+def make_filter(a):
+    """Returns (ok(host, source), filtered?)"""
+    scope = None
+    if a.tenant:
+        with open(a.tenants_file) as f:
+            t = json.load(f).get("tenants", {}).get(a.tenant)
+        if t is None:
+            sys.exit("unknown tenant %s" % a.tenant)
+        scope = t
+    if a.scope:
+        scope = json.loads(a.scope)
+    if scope is not None and scope.get("all"):
+        scope = None
+    hosts = {h.lower() for h in (scope or {}).get("hosts", [])}
+    globs = [x.lower() for x in (scope or {}).get("host_globs", [])]
+    srcs = set((scope or {}).get("sources", []))
+    nh = {h.lower() for h in (a.host or [])}
+    ns = set(a.source or [])
+
+    def ok(host, source):
+        h, s = str(host or "").lower(), str(source or "")
+        if scope is not None and not (h in hosts or s in srcs or any(fnmatch.fnmatchcase(h, x) for x in globs)):
+            return False
+        if nh and h not in nh:
+            return False
+        if ns and s not in ns:
+            return False
+        return True
+    return ok, (scope is not None or bool(nh) or bool(ns))
+
+
+def eps_stats(minutes, per_min):
+    vals = [per_min.get(m, 0) / 60.0 for m in minutes]
+    if not vals:
+        return {"min": None, "avg": None, "p95": None, "max": None, "current": None}
+    s = sorted(vals)
+    r = lambda x: round(x, 2)
+    return {"min": r(s[0]), "avg": r(sum(vals) / len(vals)), "p95": r(s[max(0, math.ceil(0.95 * len(s)) - 1)]),
+            "max": r(s[-1]), "current": r(vals[-1])}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--since", default="-24h")
+    ap.add_argument("--until")
+    ap.add_argument("--by", default="source,host,severity,reason,incident")
+    ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--incident")
+    ap.add_argument("--tenant")
+    ap.add_argument("--scope")
+    ap.add_argument("--host", action="append")
+    ap.add_argument("--source", action="append")
+    ap.add_argument("--tenants-file", default=TENANTS)
+    ap.add_argument("--base", default=BASE)
+    ap.add_argument("--json", action="store_true")
+    argv, i = [], 0
+    raw = sys.argv[1:]
+    while i < len(raw):  # allow "--since -2h" (argparse would read -2h as an option)
+        if raw[i] in ("--since", "--until") and i + 1 < len(raw):
+            argv.append(raw[i] + "=" + raw[i + 1])
+            i += 2
+            continue
+        argv.append(raw[i])
+        i += 1
+    a = ap.parse_args(argv)
+    now = dt.datetime.now(dt.timezone.utc)
+    since, until = parse_time(a.since, now), parse_time(a.until, now) or now
+    dims = [d for d in a.by.split(",") if d]
+    for d in dims:
+        if d not in DIMS:
+            sys.exit("unknown --by dimension %s (use %s)" % (d, ",".join(DIMS)))
+    ok, filtered = make_filter(a)
+
+    files = []
+    for p in sorted(glob.glob(os.path.join(a.base, "out/poc-sink/*.ndjson*"))):
+        m = re.search(r"(\d{8})\.ndjson", os.path.basename(p))
+        if m:
+            day = dt.datetime.strptime(m.group(1), "%Y%m%d").replace(tzinfo=dt.timezone.utc)
+            if day + dt.timedelta(days=1) < since or day > until + dt.timedelta(minutes=5):
+                continue
+        files.append(p)
+
+    by = {d: collections.Counter() for d in dims}
+    tpl, tpl_text = collections.Counter(), {}
+    subtype = collections.Counter()
+    windows = collections.Counter()
+    anom = []
+    n_events = n_summary = n_backfill = 0
+    seen_minutes = set()
+    raw_min, fwd_min = collections.Counter(), collections.Counter()
+    raw_by_src = collections.Counter()
+    dropped = 0
+    tmin = tmax = fmax = None
+    size = 0
+    for p in files:
+        size += os.path.getsize(p)
+        with open_any(p) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                lf = r.get("logfilter") or {}
+                reason = lf.get("reason")
+                host, source = g(r, ("host", "name")), g(r, ("log", "source"))
+                if reason == "summary":
+                    ws = ptime(lf.get("window_start"))
+                    if ws is None or ws < since or ws >= until or a.incident:
+                        continue
+                    mk = ws.strftime("%Y-%m-%dT%H:%M")
+                    seen_minutes.add(mk)
+                    if not ok(host, source):
+                        continue
+                    n_summary += 1
+                    cnt = int((lf.get("features") or {}).get("count") or 0)
+                    raw_min[mk] += cnt
+                    fwd_min[mk] += int(lf.get("forwarded") or 0)
+                    raw_by_src[str(source)] += cnt
+                    dropped += max(int(lf.get("would_drop") or 0), 0)
+                    windows[lf.get("window_decision", "?")] += 1
+                    if lf.get("anomalous"):
+                        anom.append((lf.get("anomaly_score", 0), lf.get("window_id"), cnt,
+                                     lf.get("forwarded", 0), "; ".join(lf.get("reasons", []))[:120]))
+                    continue
+                t = ptime(lf.get("forwarded_at") or r.get("@timestamp"))
+                if t is None or t < since or t > until:
+                    continue
+                if a.incident and g(r, ("incident", "id")) != a.incident:
+                    continue
+                if not ok(host, source):
+                    continue
+                n_events += 1
+                fmax = t if fmax is None or t > fmax else fmax
+                if reason == "incident_backfill":
+                    n_backfill += 1
+                et = ptime(r.get("@timestamp"))
+                if et:
+                    tmin = et if tmin is None or et < tmin else tmin
+                    tmax = et if tmax is None or et > tmax else tmax
+                for d in dims:
+                    v = g(r, DIMS[d])
+                    if v is not None:
+                        by[d][str(v)] += 1
+                tid = lf.get("template_id")
+                if tid:
+                    tpl[tid] += 1
+                    tpl_text.setdefault(tid, lf.get("template", ""))
+                fg = r.get("fg") or {}
+                if fg:
+                    subtype["%s/%s" % (fg.get("type", "-"), fg.get("subtype", "-"))] += 1
+
+    minutes = sorted(seen_minutes)
+    raw = sum(raw_min.values())
+    counters_total, raw_hourly = None, None
+    if not filtered:
+        try:
+            with open(os.path.join(a.base, "state/counters.json")) as f:
+                c = json.load(f)
+            counters_total = c.get("total", {})
+            lo, hi = since.strftime("%Y-%m-%dT%H"), until.strftime("%Y-%m-%dT%H")
+            raw_hourly = sum(h.get("raw_events", 0) for hr, h in c.get("hourly", {}).items() if lo <= hr <= hi)
+        except (OSError, ValueError):
+            pass
+    sent = n_events - n_backfill
+    red = (1 - sent / raw) if raw else None
+    red_sum = (1 - (sent + n_summary) / raw) if raw else None
+    top_anom = sorted(anom, key=lambda x: -(x[0] or 0))[:a.top]
+    expected = max(0, int((until - since).total_seconds() // 60) - 1)
+    eps = {"raw": eps_stats(minutes, raw_min), "forwarded": eps_stats(minutes, fwd_min),
+           "minutes_observed": len(minutes), "minutes_missing": max(0, expected - len(minutes)),
+           "current_minute": (minutes[-1] + ":00Z") if minutes else None, "window_secs": 60}
+    res = {
+        "period": {"since": since.isoformat(), "until": until.isoformat()},
+        "filtered": filtered,
+        "sink": {"files": len(files), "bytes": size},
+        "events": {"forwarded": sent, "incident_backfill": n_backfill, "summary_records": n_summary,
+                   "first_event": tmin.isoformat() if tmin else None, "last_event": tmax.isoformat() if tmax else None,
+                   "last_forwarded": fmax.isoformat() if fmax else None},
+        "reduction": {"raw_events": raw, "forwarded_events": sent, "reduction_ratio": red,
+                      "reduction_ratio_incl_summaries": red_sum, "scorer_dropped": dropped,
+                      "raw_by_source": dict(raw_by_src), "raw_events_hourly_counters": raw_hourly},
+        "eps": eps,
+        "windows": dict(windows),
+        "breakdown": {d: dict(by[d].most_common(a.top)) for d in dims},
+        "top_templates": [{"template_id": t, "count": n, "template": tpl_text.get(t, "")} for t, n in tpl.most_common(a.top)],
+        "top_fg_subtypes": dict(subtype.most_common(a.top)),
+        "top_anomalous_windows": [{"score": s, "window_id": w, "events": n, "forwarded": fw, "reasons": rs}
+                                  for s, w, n, fw, rs in top_anom],
+        "counters_total": counters_total,
+    }
+    if a.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    pct = lambda x: "n/a" if x is None else "%.2f %%" % (100 * x)
+    nf = lambda x: "-" if x is None else "%.2f" % x
+    er, ef = eps["raw"], eps["forwarded"]
+    print("logfilter-stats  %s .. %s (UTC)%s" % (since.strftime("%Y-%m-%d %H:%M"), until.strftime("%Y-%m-%d %H:%M"),
+                                                  "  [filtered]" if filtered else ""))
+    print("PoC sink: %d file(s), %.1f MB" % (len(files), size / 1e6))
+    print()
+    print("Raw events (window summaries):  %10d" % raw)
+    print("Forwarded events (SIEM):        %10d   (+ %d summary records, %d incident backfill)" % (sent, n_summary, n_backfill))
+    print("Reduction ratio:                %10s   (incl. summaries %s)" % (pct(red), pct(red_sum)))
+    print("EPS raw (60 s windows):         min %s  avg %s  p95 %s  max %s  current %s" % (
+        nf(er["min"]), nf(er["avg"]), nf(er["p95"]), nf(er["max"]), nf(er["current"])))
+    print("EPS forwarded:                  avg %s  max %s  current %s   (%d minutes, %d missing)" % (
+        nf(ef["avg"]), nf(ef["max"]), nf(ef["current"]), eps["minutes_observed"], eps["minutes_missing"]))
+    print("Windows:                        %s" % (", ".join("%s=%d" % kv for kv in sorted(windows.items())) or "-"))
+    if tmin:
+        print("Forwarded event time range:     %s .. %s" % (tmin.strftime("%Y-%m-%d %H:%M:%S"), tmax.strftime("%Y-%m-%d %H:%M:%S")))
+    if raw_by_src:
+        print("Raw by source:                  %s" % ", ".join("%s=%d" % kv for kv in raw_by_src.most_common()))
+    for d in dims:
+        if by[d]:
+            print("\nBy %s:" % d)
+            for k, n in by[d].most_common(a.top):
+                print("  %8d  %s" % (n, k))
+    if tpl:
+        print("\nTop templates (forwarded):")
+        for t, n in tpl.most_common(a.top):
+            print("  %8d  %s  %s" % (n, t, tpl_text.get(t, "")[:90]))
+    if subtype:
+        print("\nTop FortiGate type/subtype (forwarded):")
+        for t, n in subtype.most_common(a.top):
+            print("  %8d  %s" % (n, t))
+    print("\nTop anomalous windows:")
+    if not top_anom:
+        print("  (none)")
+    for s, w, n, fw, rs in top_anom:
+        print("  score %6.2f  %s  events=%s forwarded=%s  %s" % (s or 0, w, n, fw, rs))
+
+
+if __name__ == "__main__":
+    main()

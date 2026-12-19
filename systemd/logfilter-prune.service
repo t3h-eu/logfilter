@@ -1,0 +1,13 @@
+[Unit]
+Description=LogFilter - retention and disk usage cap pruner
+
+[Service]
+Type=oneshot
+User=logfilter
+Group=logfilter
+ExecStart=/opt/logfilter/venv/bin/python3 /usr/local/sbin/logfilter-prune
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/logfilter

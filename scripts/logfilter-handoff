@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""logfilter-handoff - atomic hand-off of closed hourly NDJSON spool files to out/ready/ (SIEM file ingest).
+out/spool/<prefix>-YYYYmmddTHH.ndjson (closed hour) -> out/ready/<same>.ndjson.gz + .sha256 + .manifest.json
+"""
+import datetime as dt, glob, gzip, hashlib, json, os, re, shutil
+
+BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
+PREFIX = os.environ.get("LOGFILTER_SPOOL_PREFIX", "logfilter")
+
+
+def main():
+    cur = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H")
+    ready = os.path.join(BASE, "out/ready")
+    os.makedirs(ready, exist_ok=True)
+    for p in sorted(glob.glob(os.path.join(BASE, f"out/spool/{PREFIX}-*.ndjson"))):
+        m = re.search(r"-(\d{8}T\d{2})\.ndjson$", p)
+        if not m or m.group(1) >= cur:
+            continue
+        name = os.path.basename(p) + ".gz"
+        tmp = os.path.join(ready, "." + name + ".tmp")
+        lines = 0
+        h = hashlib.sha256()
+        with open(p, "rb") as src, gzip.open(tmp, "wb") as dst:
+            for line in src:
+                lines += 1
+                dst.write(line)
+        with open(tmp, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        os.replace(tmp, os.path.join(ready, name))
+        with open(os.path.join(ready, name + ".sha256.tmp"), "w") as f:
+            f.write("%s  %s\n" % (h.hexdigest(), name))
+        os.replace(os.path.join(ready, name + ".sha256.tmp"), os.path.join(ready, name + ".sha256"))
+        man = {"file": name, "sha256": h.hexdigest(), "records": lines, "hour_utc": m.group(1),
+               "created": dt.datetime.now(dt.timezone.utc).isoformat(), "producer": "logfilter-scorer"}
+        with open(os.path.join(ready, name + ".manifest.json.tmp"), "w") as f:
+            json.dump(man, f, indent=1)
+        os.replace(os.path.join(ready, name + ".manifest.json.tmp"), os.path.join(ready, name + ".manifest.json"))
+        os.unlink(p)
+        print("handed off %s (%d records)" % (name, lines))
+
+
+if __name__ == "__main__":
+    main()

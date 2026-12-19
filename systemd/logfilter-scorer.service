@@ -1,0 +1,23 @@
+[Unit]
+Description=LogFilter - dynamic baseline EWMA z-score scorer (127.0.0.1:9600)
+After=network-online.target
+Before=vector.service
+
+[Service]
+Type=simple
+User=logfilter
+Group=logfilter
+ExecStart=/opt/logfilter/venv/bin/python3 /opt/logfilter/logfilter/scorer.py
+Restart=on-failure
+RestartSec=5
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/logfilter
+MemoryMax=2G
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

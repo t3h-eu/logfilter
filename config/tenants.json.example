@@ -1,0 +1,29 @@
+{
+  "trusted_proxies": ["192.0.2.50"],
+  "open_read_from": ["127.0.0.1", "::1"],
+  "user_headers": ["X-Remote-User", "X-Forwarded-User"],
+  "allow_basic_user_from_trusted_proxy": false,
+  "proxy_key_header": "X-Logfilter-Proxy-Key",
+  "proxy_key_sha256": null,
+  "admin_tenant": "admin",
+  "tenants": {
+    "admin": {
+      "label": "Admin",
+      "all": true,
+      "allow_status": true,
+      "allow_backfill": true
+    },
+    "network-ops": {
+      "label": "Network Ops",
+      "all": false,
+      "hosts": ["fw-*", "sw-*", "router-*"],
+      "sources": ["syslog"],
+      "allow_status": false,
+      "allow_backfill": false
+    }
+  },
+  "users": {
+    "alice": "admin",
+    "bob": "network-ops"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "listen": "127.0.0.1",
+  "port": 9600,
+  "base": "/srv/logfilter",
+  "window_secs": 60,
+  "grace_secs": 3,
+  "warmup_windows": 10,
+  "z_threshold": 4.0,
+  "alpha": 0.1,
+  "alpha_anomalous": 0.02,
+  "template_min_count": 20,
+  "new_template_min_count": 5,
+  "syslog_target": ["127.0.0.1", 1514],
+  "spool": true,
+  "spool_prefix": "logfilter",
+  "sd_id": "logfilter@32473"
+}

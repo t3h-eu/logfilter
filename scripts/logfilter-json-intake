@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""logfilter-json-intake - NDJSON input B housekeeping (runs every minute).
+ 1. in/incoming/[<source>/]*.ndjson, unchanged for 30 s -> hardlink to in/done/<source>/YYYYmmdd/
+    and atomic rename into in/json/<source>/ (Vector reads it there).
+ 2. files dropped directly into in/json/<source>/ that have no archive link yet -> hardlink to in/done/.
+Vector removes the in/json link 300 s after EOF; the in/done link stays (retention 14 d, logfilter-prune).
+"""
+import datetime as dt, os, time
+
+BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
+
+
+def done_dir(src):
+    d = os.path.join(BASE, "in/done", src, dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d"))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def link(p, src):
+    d = done_dir(src)
+    dst = os.path.join(d, os.path.basename(p))
+    if os.path.exists(dst):
+        dst = os.path.join(d, "%d-%s" % (int(time.time()), os.path.basename(p)))
+    os.link(p, dst)
+    return dst
+
+
+def main():
+    now = time.time()
+    inc = os.path.join(BASE, "in/incoming")
+    for root, _, files in os.walk(inc):
+        for f in files:
+            if not f.endswith(".ndjson"):
+                continue
+            p = os.path.join(root, f)
+            rel = os.path.relpath(root, inc)
+            src = "default" if rel == "." else rel.split(os.sep)[0]
+            st = os.stat(p)
+            if now - st.st_mtime < 30:
+                continue
+            link(p, src)
+            dstdir = os.path.join(BASE, "in/json", src)
+            os.makedirs(dstdir, exist_ok=True)
+            os.replace(p, os.path.join(dstdir, f))
+            print("intake %s -> in/json/%s/" % (p, src))
+    js = os.path.join(BASE, "in/json")
+    for root, _, files in os.walk(js):
+        for f in files:
+            p = os.path.join(root, f)
+            if not f.endswith(".ndjson") or os.stat(p).st_nlink > 1:
+                continue
+            rel = os.path.relpath(root, js)
+            src = "default" if rel == "." else rel.split(os.sep)[0]
+            print("archived %s -> %s" % (p, link(p, src)))
+
+
+if __name__ == "__main__":
+    main()

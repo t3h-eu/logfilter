@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.env
+*.crt
+*.key
+*.pem
+*_ed25519
+known_hosts
+api_tokens.json
+tenants.json
+data/

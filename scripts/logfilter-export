@@ -1,0 +1,123 @@
+#!/usr/bin/python3
+"""logfilter-export - restricted SSH forced command for remote raw-log archive host.
+
+Only reachable via ~logread/.ssh/authorized_keys:
+  restrict,from="192.0.2.10",command="/usr/local/sbin/logfilter-export" ssh-ed25519 ... logfilter
+Allowed SSH_ORIGINAL_COMMAND:
+  list                                   JSON list of archive files (name, size, mtime, first/last timestamp)
+  stream <file> [--fixed <string>]       file content (plain or .xz via xzcat), optional fixed-string grep
+No shell, no paths: <file> must match the allowlist below and live directly in LOGFILTER_ARCHIVE_DIR (default /var/log/remote).
+Everything runs under nice -n 19 / ionice -c3.
+"""
+import json, lzma, os, re, shlex, subprocess, sys
+
+DIR = os.environ.get("LOGFILTER_ARCHIVE_DIR", "/var/log/remote")
+ALLOW = re.compile(r"^(remote\.log(-\d{8})?(\.xz)?|unifi-[A-Za-z0-9._-]{1,64}\.log)$")
+TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s")
+
+
+def die(msg, code=2):
+    sys.stderr.write("logfilter-export: %s\n" % msg)
+    sys.exit(code)
+
+
+def first_ts(path):
+    try:
+        opener = lzma.open if path.endswith(".xz") else open
+        with opener(path, "rb") as f:
+            for _ in range(20):
+                line = f.readline(65536).decode("utf-8", "replace")
+                if not line:
+                    break
+                m = TS.match(line)
+                if m:
+                    return m.group(1)
+    except (OSError, lzma.LZMAError, EOFError):
+        return None
+    return None
+
+
+def last_ts(path):
+    if path.endswith(".xz"):
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 262144))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        for line in reversed(lines):
+            m = TS.match(line)
+            if m:
+                return m.group(1)
+    except OSError:
+        return None
+    return None
+
+
+def cmd_list():
+    names = sorted(n for n in os.listdir(DIR) if ALLOW.match(n))
+    out = []
+    for n in names:
+        p = os.path.join(DIR, n)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        readable = os.access(p, os.R_OK)
+        shadowed = n.endswith(".xz") and os.path.exists(p[:-3])  # original still there -> .xz unfinished/broken
+        rec = {"name": n, "size": st.st_size, "mtime": int(st.st_mtime), "compressed": n.endswith(".xz"),
+               "readable": readable, "shadowed": shadowed}
+        if readable and not shadowed:
+            rec["first_ts"] = first_ts(p)
+            rec["last_ts"] = last_ts(p)
+        out.append(rec)
+    json.dump({"dir": DIR, "files": out}, sys.stdout)
+    sys.stdout.write("\n")
+
+
+def cmd_stream(args):
+    if not args:
+        die("stream needs a file name")
+    name, fixed = args[0], None
+    rest = args[1:]
+    if rest:
+        if len(rest) != 2 or rest[0] != "--fixed":
+            die("usage: stream <file> [--fixed <string>]")
+        fixed = rest[1]
+        if not fixed or len(fixed) > 256 or "\n" in fixed or "\x00" in fixed:
+            die("bad --fixed string")
+    if not ALLOW.match(name):
+        die("file not allowed")
+    path = os.path.join(DIR, name)
+    if not os.path.isfile(path) or os.path.islink(path):
+        die("no such file")
+    nice = ["nice", "-n", "19", "ionice", "-c3"]
+    reader = nice + (["xzcat", "--", path] if name.endswith(".xz") else ["cat", "--", path])
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    if fixed is None:
+        os.execvpe(reader[0], reader, env)
+    p1 = subprocess.Popen(reader, stdout=subprocess.PIPE, env=env)
+    p2 = subprocess.Popen(nice + ["grep", "-F", "--", fixed], stdin=p1.stdout, env=env)
+    p1.stdout.close()
+    rc = p2.wait()
+    p1.wait()
+    sys.exit(0 if rc in (0, 1) else rc)
+
+
+def main():
+    try:
+        args = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+    except ValueError:
+        die("cannot parse command")
+    if not args:
+        die("no command (allowed: list, stream <file> [--fixed <string>])")
+    if args[0] == "list" and len(args) == 1:
+        return cmd_list()
+    if args[0] == "stream":
+        return cmd_stream(args[1:])
+    die("command not allowed")
+
+
+if __name__ == "__main__":
+    main()

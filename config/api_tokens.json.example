@@ -1,0 +1,16 @@
+{
+  "tokens": [
+    {
+      "id": "admin",
+      "sha256": "REPLACE_WITH_SHA256_HEX_OF_YOUR_SECRET_TOKEN",
+      "scopes": ["preview", "send"],
+      "tenant": "admin"
+    },
+    {
+      "id": "readonly-automation",
+      "sha256": "REPLACE_WITH_SHA256_HEX_OF_YOUR_READONLY_TOKEN",
+      "scopes": ["preview"],
+      "tenant": "admin"
+    }
+  ]
+}

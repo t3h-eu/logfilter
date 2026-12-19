@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="cs" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LogFilter — Lightweight SIEM</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root{--bg:#10141a;--panel:#171d26;--panel2:#1d2531;--fg:#e3e8ef;--mut:#8b97a8;--line:#2a3442;--acc:#4da3ff;--ok:#3ecf8e;--warn:#f5b84b;--bad:#ff6b6b;--bar:#2b5b8f}
+:root[data-theme=light]{--bg:#f4f6f9;--panel:#fff;--panel2:#eef1f5;--fg:#1c2430;--mut:#5d6b7e;--line:#d5dbe3;--acc:#0b6bcb;--ok:#13894f;--warn:#b26b00;--bad:#c62f2f;--bar:#9cc4f0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+header h1{font-size:16px;margin:0;font-weight:650}
+header h1{display:inline-flex;align-items:center;gap:9px}.logo{flex:none;display:block}
+header h1 small{color:var(--mut);font-weight:400;margin-left:8px}
+.sp{flex:1}
+select,input,button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 9px;font:inherit}
+button{cursor:pointer}button:hover{border-color:var(--acc)}
+button.on{border-color:var(--acc);color:var(--acc)}
+label.chk{display:inline-flex;gap:6px;align-items:center;color:var(--mut)}
+nav{display:flex;gap:4px;padding:8px 18px 0;border-bottom:1px solid var(--line)}
+nav button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:8px 14px}
+nav button.act{border-bottom-color:var(--acc);color:var(--acc)}
+main{padding:16px 18px;max-width:1500px;margin:0 auto}
+.tab{display:none}.tab.act{display:block}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.card .k{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.card .v{font-size:26px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums}
+.card .s{color:var(--mut);font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow:auto}
+.box h2{font-size:13px;margin:0 0 8px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:500;font-size:12px}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.bar{width:34%}
+.b{height:8px;background:var(--bar);border-radius:4px;min-width:1px}
+.tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--line)}
+.t-critical{color:var(--bad);border-color:var(--bad)}.t-anomaly{color:var(--warn);border-color:var(--warn)}
+.t-allowlist{color:var(--acc);border-color:var(--acc)}.t-summary{color:var(--mut)}.t-incident_backfill{color:var(--ok);border-color:var(--ok)}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.mut{color:var(--mut)}
+.filters{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center}
+.ev{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(320px,1fr);gap:14px}
+@media(max-width:1000px){.ev{grid-template-columns:1fr}}
+#evrows td:first-child{white-space:nowrap}
+#evrows tr{cursor:pointer}#evrows tr:hover,#evrows tr.sel{background:var(--panel2)}
+td.msg{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mut)}
+pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace}
+#detail{max-height:70vh;overflow:auto}
+#err{display:none;margin:10px 18px 0;padding:8px 12px;border:1px solid var(--bad);border-radius:8px;color:var(--bad)}
+.foot{color:var(--mut);font-size:12px;margin-top:14px}
+.disk{height:12px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.disk>div{height:100%;background:var(--ok)}
+.badge{display:inline-block;padding:2px 10px;border-radius:12px;border:1px solid var(--acc);color:var(--acc);font-size:12px}
+.badge.ten{border-color:var(--warn);color:var(--warn)}
+.hide{display:none!important}
+.epsbox{margin-bottom:16px}
+.epsrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px}
+.epsrow .card .v{font-size:20px}
+.epsgrp{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1.2fr);gap:14px}
+@media(max-width:900px){.epsgrp{grid-template-columns:1fr}}
+.hm{margin-bottom:14px;overflow:visible!important}
+.hmh{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-bottom:10px}
+.hmh h2{margin:0}
+.seg{display:inline-flex}.seg button{border-radius:0;margin-left:-1px;padding:3px 10px}
+.seg button:first-child{border-radius:6px 0 0 6px;margin-left:0}.seg button:last-child{border-radius:0 6px 6px 0}
+.seg button.on{border-color:var(--acc);color:var(--acc);position:relative;z-index:1}
+.live{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;letter-spacing:.05em;color:var(--mut)}
+.live i{width:9px;height:9px;border-radius:50%;background:var(--mut);display:inline-block}
+.live.sse{color:var(--ok)}.live.sse i{background:var(--ok);animation:hmp 1.4s infinite}
+.live.poll{color:var(--warn)}.live.poll i{background:var(--warn)}
+@keyframes hmp{0%{box-shadow:0 0 0 0 rgba(62,207,142,.6)}100%{box-shadow:0 0 0 8px rgba(62,207,142,0)}}
+@media(prefers-reduced-motion:reduce){.live.sse i{animation:none}}
+.hmleg{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--mut);flex-wrap:wrap}
+.hmleg i{display:inline-block;width:14px;height:10px;border-radius:2px;border:1px solid var(--line)}
+.hmleg i+span{margin-right:6px}
+.hmwrap{position:relative;width:100%}
+#hm-cv{display:block;width:100%;min-height:80px}
+.hmtip{position:absolute;z-index:6;pointer-events:none;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;line-height:1.5;box-shadow:0 4px 14px rgba(0,0,0,.35);white-space:nowrap}
+.hmtip b{font-size:13px}
+
+</style>
+</head>
+<body>
+<header>
+  <h1><svg class="logo" viewBox="0 0 64 64" width="26" height="26" aria-hidden="true" focusable="false"><path d="M32 3 56 12v18c0 15-10 26-24 31C18 56 8 45 8 30V12Z" fill="#1d6fd6" stroke="#0b3d7a" stroke-width="2.5" stroke-linejoin="round"/><path d="M13 34h10l4-10 6 20 5-15 3 5h10" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>LogFilter<small>Lightweight SIEM</small></span></h1>
+  <span class="badge" id="viewer">…</span>
+  <div class="sp"></div>
+  <label class="chk hide" id="tenantwrap">Tenant
+    <select id="tenant"><option value="">Všichni</option></select></label>
+  <label class="chk hide" id="scopewrap">Zdroj
+    <select id="scope"><option value="">Všechny zdroje</option></select>
+  </label>
+  <label class="chk">Okno
+    <select id="win"><option>15m</option><option selected>1h</option><option>6h</option><option>24h</option><option>7d</option></select>
+  </label>
+  <label class="chk"><input type="checkbox" id="auto" checked> automatická obnova (15 s)</label>
+  <button id="reload" title="Obnovit teď">Obnovit</button>
+  <input id="token" type="password" placeholder="Bearer token" size="18" autocomplete="off">
+  <button id="theme" title="Světlý / tmavý režim">Světlý / tmavý</button>
+</header>
+<div id="err"></div>
+<nav>
+  <button data-tab="stats" class="act">Přehled</button>
+  <button data-tab="events">Události &amp; anomálie</button>
+  <button data-tab="status" id="statustab">Stav služeb</button>
+</nav>
+<main>
+<section class="tab act" id="tab-stats">
+  <div class="cards" id="kpis"></div>
+  <div class="box epsbox"><h2>EPS – události za sekundu (uzavřená 60s okna)</h2>
+    <div class="epsgrp">
+      <div><div class="mut">Vstup (surové události)</div><div class="epsrow" id="eps-raw"></div></div>
+      <div><div class="mut">Výstup do SIEM (propuštěné)</div><div class="epsrow" id="eps-fwd"></div></div>
+    </div>
+    <div class="foot" id="epsfoot"></div>
+  </div>
+  <div class="grid">
+    <div class="box"><h2>Nejčastější šablony</h2><table id="t-templates"></table></div>
+    <div class="box"><h2>Hosty</h2><table id="t-host"></table></div>
+    <div class="box"><h2>Důvody propuštění</h2><table id="t-reason"></table></div>
+    <div class="box"><h2>Závažnost</h2><table id="t-severity"></table></div>
+    <div class="box"><h2>Zdroje</h2><table id="t-source"></table></div>
+  </div>
+  <div class="foot" id="statsfoot"></div>
+</section>
+<section class="tab" id="tab-events">
+  <div class="filters">
+    <select id="f-reason"><option value="">všechny důvody</option><option>critical</option><option>anomaly</option><option>allowlist</option><option>summary</option><option>incident_backfill</option></select>
+    <input id="f-host" placeholder="host (obsahuje)" size="18">
+    <input id="f-q" placeholder="hledat text" size="26">
+    <select id="f-limit"><option>100</option><option selected>200</option><option>500</option></select>
+    <button id="f-go">Hledat</button>
+    <span class="mut" id="evinfo"></span>
+  </div>
+  <div class="ev">
+    <div class="box"><table><thead><tr><th>Čas</th><th>Host</th><th>Sev.</th><th>Důvod</th><th>Šablona</th><th>Zpráva</th></tr></thead><tbody id="evrows"></tbody></table></div>
+    <div class="box"><h2>Detail záznamu</h2><div id="detail"><pre class="mut">Vyberte řádek.</pre></div></div>
+  </div>
+</section>
+<section class="tab" id="tab-status">
+  <div class="box hm hide" id="hm-card">
+    <div class="hmh">
+      <h2>Živá heatmapa aktivity</h2>
+      <span class="live" id="hm-live"><i></i><span id="hm-state">…</span></span>
+      <div class="seg" id="hm-mode"><button data-m="raw" class="on" title="Počet surových událostí na host a minutu (logaritmická škála)">Aktivita (raw)</button><button data-m="z" title="Barva podle z-skóre okna; anomální okna červeně">Anomálie (z-skóre)</button></div>
+      <div class="seg" id="hm-win"><button data-w="30">30 min</button><button data-w="60" class="on">60 min</button><button data-w="180">3 h</button></div>
+      <button id="hm-pause">Pozastavit</button>
+      <span class="sp"></span>
+      <div class="hmleg" id="hm-leg"></div>
+    </div>
+    <div class="hmwrap" id="hm-wrap"><canvas id="hm-cv" role="img" aria-label="Heatmapa aktivity hostů v čase"></canvas><div class="hmtip hide" id="hm-tip"></div></div>
+    <div class="foot" id="hm-foot"></div>
+  </div>
+  <div class="grid" id="statusgrid"></div>
+</section>
+</main>
+<script>
+(function(){
+"use strict";
+var $=function(s){return document.querySelector(s)};
+function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined&&text!==null)e.textContent=text;return e}
+function nf(n){return n===null||n===undefined?"–":Number(n).toLocaleString("cs-CZ")}
+function pct(x){return x===null||x===undefined?"–":(x*100).toFixed(1).replace(".",",")+" %"}
+function when(s){if(!s)return "–";var d=new Date(s);return isNaN(d)?String(s):d.toLocaleString("cs-CZ",{timeZone:"Europe/Prague",hour12:false})}
+function ago(s){if(!s)return "";var d=(Date.now()-new Date(s).getTime())/1000;if(isNaN(d))return "";if(d<0)d=0;if(d<90)return Math.round(d)+" s";if(d<5400)return Math.round(d/60)+" min";if(d<172800)return Math.round(d/3600)+" h";return Math.round(d/86400)+" d"}
+function bytes(n){var u=["B","KiB","MiB","GiB","TiB"],i=0;n=Number(n);while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0).replace(".",",")+" "+u[i]}
+var tab="stats",timer=null,seq=0,me=null;
+function scopeQ(){var t=$("#tenant").value,v=$("#scope").value,q=t?"&tenant="+encodeURIComponent(t):"";if(!v)return q;
+  var i=v.indexOf(":"),k=v.slice(0,i),x=v.slice(i+1);return q+"&"+(k==="host"?"hosts":"source")+"="+encodeURIComponent(x)}
+function e2(x){return x===null||x===undefined?"–":Number(x).toLocaleString("cs-CZ",{minimumFractionDigits:2,maximumFractionDigits:2})}
+function showErr(m){var e=$("#err");if(m){e.textContent=m;e.style.display="block"}else{e.style.display="none"}}
+function api(path){
+  var h={Accept:"application/json"},t=sessionStorage.getItem("lf_token");
+  if(t)h.Authorization="Bearer "+t;
+  return fetch(path,{headers:h,cache:"no-store"}).then(function(r){
+    if(r.status===401)throw new Error("401 – vyžadován Bearer token (pole vpravo nahoře) nebo přístup přes autorizovanou proxy.");
+    if(r.status===403)throw new Error("403 – pro tento pohled nemáte oprávnění.");
+    if(!r.ok)throw new Error(path+" → HTTP "+r.status);
+    return r.json();
+  });
+}
+function kpi(parent,k,v,s){var c=el("div","card");c.appendChild(el("div","k",k));c.appendChild(el("div","v",v));if(s)c.appendChild(el("div","s",s));parent.appendChild(c)}
+function clear(n){while(n.firstChild)n.removeChild(n.firstChild)}
+function ranking(tbl,rows,head){
+  clear(tbl);var max=1,i;for(i=0;i<rows.length;i++)if(rows[i][1]>max)max=rows[i][1];
+  var tr=el("tr");tr.appendChild(el("th",null,head));tr.appendChild(el("th","n","počet"));tr.appendChild(el("th"));tbl.appendChild(tr);
+  rows.forEach(function(r){
+    var row=el("tr");row.appendChild(el("td",null,r[0]));row.appendChild(el("td","n",nf(r[1])));
+    var td=el("td","bar"),b=el("div","b");b.style.width=Math.max(1,Math.round(100*r[1]/max))+"%";td.appendChild(b);row.appendChild(td);tbl.appendChild(row);
+  });
+  if(!rows.length){var e=el("tr");e.appendChild(el("td","mut","žádná data"));tbl.appendChild(e)}
+}
+function top(obj,n){return Object.keys(obj||{}).map(function(k){return [k,obj[k]]}).sort(function(a,b){return b[1]-a[1]}).slice(0,n||12)}
+function renderEps(d){
+  var e=d.eps||{},r=e.raw||{},f=e.forwarded||{},a=$("#eps-raw"),b=$("#eps-fwd");clear(a);clear(b);
+  kpi(a,"aktuální",e2(r.current),null);kpi(a,"průměr",e2(r.avg),null);kpi(a,"min",e2(r.min),null);kpi(a,"p95",e2(r.p95),null);kpi(a,"max",e2(r.max),null);
+  kpi(b,"aktuální",e2(f.current),null);kpi(b,"průměr",e2(f.avg),null);kpi(b,"max",e2(f.max),null);
+  $("#epsfoot").textContent="EPS minuty = součet všech oken (hostů) dané minuty / 60 s; "+nf(e.minutes_observed)+" uzavřených minut"+(e.minutes_missing?(", "+nf(e.minutes_missing)+" bez dat"):"")+(e.current_minute?(" · aktuální = minuta od "+when(e.current_minute)):"");
+}
+function renderStats(d){
+  renderEps(d);
+  var k=$("#kpis");clear(k);var r=d.reduction||{},w=d.windows||{},e=d.events||{};
+  kpi(k,"Surové události",nf(r.raw_events),"Vector → scorer");
+  kpi(k,"Propuštěno do SIEM",nf(e.forwarded),"+ "+nf(e.summary_records)+" souhrnů, "+nf(e.incident_backfill)+" backfill");
+  kpi(k,"Redukce",pct(r.reduction_ratio),"se souhrny "+pct(r.reduction_ratio_incl_summaries));
+  kpi(k,"Okna: rozběh / normální",nf(w.warmup)+" / "+nf(w.normal),"60 s okna, EWMA z-score");
+  kpi(k,"Anomální okna",nf(w.anomaly),null);
+  var lf=e.last_forwarded||e.last_event;kpi(k,"Poslední propuštění",lf?("před "+ago(lf)):"–",when(lf));
+  ranking($("#t-templates"),(d.top_templates||[]).map(function(t){return [t.template,t.count]}),"šablona");
+  var b=d.breakdown||{};
+  ranking($("#t-host"),top(b.host),"host");ranking($("#t-reason"),top(b.reason),"důvod");
+  ranking($("#t-severity"),top(b.severity),"závažnost");ranking($("#t-source"),top(b.source),"zdroj");
+  $("#statsfoot").textContent="Období "+when(d.period&&d.period.since)+" – "+when(d.period&&d.period.until)+" · sink "+nf(d.sink&&d.sink.files)+" souborů, "+bytes((d.sink&&d.sink.bytes)||0)+" · okno "+d.window;
+}
+var evData=[];
+function renderEvents(d){
+  evData=d.events||[];var tb=$("#evrows");clear(tb);
+  evData.forEach(function(x,i){
+    var tr=el("tr");tr.dataset.i=i;
+    tr.appendChild(el("td",null,when(x.ts)));tr.appendChild(el("td",null,x.host||"–"));tr.appendChild(el("td",null,x.severity||"–"));
+    var td=el("td"),tg=el("span","tag t-"+(x.reason||"x"),x.reason||"–");td.appendChild(tg);tr.appendChild(td);
+    tr.appendChild(el("td",null,x.template||""));tr.appendChild(el("td","msg",x.message||""));
+    tb.appendChild(tr);
+  });
+  $("#evinfo").textContent=nf(evData.length)+" záznamů (nejnovější první), prohledáno "+bytes(d.scanned_bytes||0)+(d.truncated?" · dosažen limit prohledávání":"");
+}
+function pick(i){
+  var rows=document.querySelectorAll("#evrows tr");rows.forEach(function(r){r.classList.toggle("sel",r.dataset.i==i)});
+  var d=$("#detail");clear(d);var p=el("pre");p.textContent=JSON.stringify(evData[i].rec,null,2);d.appendChild(p);
+}
+function svc(parent,name,state){
+  var tr=el("tr");tr.appendChild(el("td",null,name));
+  var td=el("td"),s=el("span",state==="active"?"ok":"bad",state);td.appendChild(s);tr.appendChild(td);parent.appendChild(tr);
+}
+function box(title){var b=el("div","box");b.appendChild(el("h2",null,title));return b}
+function kv(parent,k,v,cls){var tr=el("tr");tr.appendChild(el("td","mut",k));tr.appendChild(el("td",cls||null,v));parent.appendChild(tr)}
+function renderStatus(d){
+  var g=$("#statusgrid");clear(g);
+  var b=box("API a data"),t=el("table");
+  kv(t,"API","ok","ok");kv(t,"Verze",d.version||"–");kv(t,"Archiv SSH",d.archive_ssh===null?"nenakonfigurováno":(d.archive_ssh?"dostupný":"NEDOSTUPNÝ"),d.archive_ssh===null?"mut":(d.archive_ssh?"ok":"bad"));
+  kv(t,"Poslední událost v sinku",when(d.last_event)+(d.last_event?" (před "+ago(d.last_event)+")":""));
+  kv(t,"Aktuální soubor sinku",d.sink_file?(d.sink_file+" · "+bytes(d.sink_size)):"–");
+  var c=d.counters||{};kv(t,"Surové (od startu čítače)",nf(c.raw_events));kv(t,"Zahozeno scorerem",nf(c.dropped_events));
+  kv(t,"Kritické události",nf(c.critical_events));kv(t,"Anomální / normální / warm-up okna",nf(c.anomalous_windows)+" / "+nf(c.normal_windows)+" / "+nf(c.warmup_windows));
+  kv(t,"Fronta úloh / běžící",nf(d.queued)+" / "+((d.running||[]).length));
+  b.appendChild(t);g.appendChild(b);
+  b=box("Služby");t=el("table");var svk=Object.keys(d.services||{});
+  if(svk.length)svk.forEach(function(n){svc(t,n,d.services[n])});else kv(t,"systemd","není v tomto prostředí k dispozici","mut");b.appendChild(t);g.appendChild(b);
+  b=box("Diskové úložiště");var du=d.disk||{};
+  var bar=el("div","disk"),f=el("div");f.style.width=Math.min(100,du.used_pct||0)+"%";if((du.used_pct||0)>80)f.style.background="var(--bad)";bar.appendChild(f);b.appendChild(bar);
+  t=el("table");kv(t,"Využito",bytes(du.used)+" z "+bytes(du.total)+" ("+nf(du.used_pct)+" %)");kv(t,"Volno",bytes(du.free));kv(t,"Prune","prahy viz logfilter-prune (80 / 90 %)");
+  b.appendChild(t);g.appendChild(b);
+  b=box("Index surového archivu");t=el("table");var ri=d.raw_index;
+  if(ri){kv(t,"Vygenerován",when(ri.generated)+" (před "+ago(ri.generated)+")");kv(t,"Soubory / použitelné",nf(ri.files)+" / "+nf(ri.usable));kv(t,"Nejstarší záznam",when(ri.first_ts));kv(t,"Nejnovější záznam",when(ri.last_ts))}
+  else kv(t,"Index","není","warn");
+  b.appendChild(t);g.appendChild(b);
+}
+function load(){
+  var my=++seq;showErr("");
+  var p;
+  if(tab==="stats")p=api("/api/v1/stats?since="+encodeURIComponent($("#win").value)+scopeQ()).then(function(d){d.window=$("#win").value;return d}).then(function(d){if(my===seq)renderStats(d)});
+  else if(tab==="events"){
+    var q="?limit="+$("#f-limit").value+"&reason="+encodeURIComponent($("#f-reason").value)+"&host="+encodeURIComponent($("#f-host").value)+"&q="+encodeURIComponent($("#f-q").value);
+    p=api("/api/v1/events"+q+scopeQ()).then(function(d){if(my===seq)renderEvents(d)});
+  } else p=api("/api/v1/status").then(function(d){if(my===seq)renderStatus(d)});
+  p.catch(function(e){showErr(String(e.message||e))});
+}
+function sched(){clearInterval(timer);timer=null;if($("#auto").checked)timer=setInterval(function(){if(!document.hidden)load()},15000)}
+document.querySelectorAll("nav button").forEach(function(b){b.addEventListener("click",function(){
+  tab=b.dataset.tab;document.querySelectorAll("nav button").forEach(function(x){x.classList.toggle("act",x===b)});
+  document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("act",x.id==="tab-"+tab)});load();hmSync()})});
+$("#reload").addEventListener("click",load);$("#scope").addEventListener("change",load);$("#tenant").addEventListener("change",function(){fillScope();load()});
+function opt(sel,val,txt){var o=el("option",null,txt);o.value=val;sel.appendChild(o)}
+var who=null;
+function fillScope(){
+  var s=$("#scope"),cur=s.value,t=$("#tenant").value,src=who,ok=false;
+  if(t){(who.tenants||[]).forEach(function(x){if(x.id===t)src=x})}
+  while(s.options.length>1)s.remove(1);
+  (src.hosts||[]).forEach(function(h){opt(s,"host:"+h,"Host: "+h);if("host:"+h===cur)ok=true});
+  (src.sources||[]).forEach(function(x){opt(s,"source:"+x,"Zdroj: "+x);if("source:"+x===cur)ok=true});
+  s.value=ok?cur:"";
+}
+function initViewer(){
+  return api("/api/v1/whoami").then(function(w){
+    who=w;me=w.viewer;var b=$("#viewer");b.textContent=me.label+(me.all?"":" · omezený pohled");b.title="uživatel: "+me.user+" ("+me.via+")";b.classList.toggle("ten",!me.all);
+    $("#statustab").classList.toggle("hide",!me.allow_status);$("#hm-card").classList.toggle("hide",!me.allow_status);
+    if(me.all){
+      var t=$("#tenant");$("#tenantwrap").classList.remove("hide");
+      (w.tenants||[]).forEach(function(x){if(!x.all)opt(t,x.id,x.label)});
+    }
+    $("#scopewrap").classList.remove("hide");fillScope();
+  }).catch(function(e){showErr(String(e.message||e))});
+}
+/* ---- live heatmap (Stav služeb): SSE /api/v1/heatmap/stream, fallback polling /api/v1/heatmap ---- */
+var HM={mode:"raw",win:60,paused:false,es:null,poll:null,watch:null,retry:null,raf:0,last:0,state:"off",lastMsg:0,
+  minutes:[],hosts:[],rows:{},closed:0,skew:0,maxRaw:1,hover:null,geo:null,col:null,running:false,resync:false};
+var HS=5;
+try{var hv=localStorage.getItem("lf_hm_mode");if(hv==="raw"||hv==="z")HM.mode=hv;hv=+localStorage.getItem("lf_hm_win");if(hv===30||hv===60||hv===180)HM.win=hv}catch(e){}
+var hmFmt=new Intl.DateTimeFormat("cs-CZ",{timeZone:"Europe/Prague",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+function hmHM(sec){return hmFmt.format(new Date(sec*1000))}
+function hmNow(){return Date.now()+HM.skew}
+function hmWant(){return tab==="status"&&!!me&&!!me.allow_status&&!document.hidden&&!HM.paused}
+function hmSetFull(d){
+  HM.minutes=d.minutes.slice();HM.hosts=d.hosts.slice();HM.rows={};d.hosts.forEach(function(h,i){HM.rows[h]=d.cells[i]});
+  HM.closed=d.closed;HM.skew=d.ts*1000-Date.now();hmMax();hmRedraw();
+}
+function hmMax(){var m=1;HM.hosts.forEach(function(h){var r=HM.rows[h];for(var i=0;i<r.length;i+=HS)if(r[i]>m)m=r[i]});HM.maxRaw=m}
+function hmTail(t){
+  HM.skew=t.ts*1000-Date.now();HM.closed=t.closed;var n=t.minutes.length,miss=false,last,k;
+  for(k=0;k<n;k++){
+    var m=t.minutes[k];
+    while(HM.minutes.length&&HM.minutes[HM.minutes.length-1]<m){
+      HM.minutes.push(HM.minutes[HM.minutes.length-1]+60);HM.minutes.shift();
+      for(var h in HM.rows){HM.rows[h].splice(0,HS);for(var z=0;z<HS;z++)HM.rows[h].push(0)}
+    }
+  }
+  var N=HM.minutes.length;
+  t.hosts.forEach(function(h,hi){
+    var r=HM.rows[h];if(!r){r=HM.rows[h]=new Array(N*HS).fill(0);miss=true}
+    for(k=0;k<n;k++){
+      var i=HM.minutes.indexOf(t.minutes[k]);if(i<0)continue;
+      for(var j=0;j<HS;j++)r[i*HS+j]=t.cells[hi][k*HS+j];
+    }
+  });
+  HM.hosts=t.hosts.slice();for(var h2 in HM.rows)if(HM.hosts.indexOf(h2)<0)delete HM.rows[h2];
+  hmMax();hmRedraw();
+  if(miss&&!HM.resync){HM.resync=true;api("/api/v1/heatmap?minutes="+HM.win).then(function(d){HM.resync=false;if(hmWant())hmSetFull(d)}).catch(function(){HM.resync=false})}
+}
+function hmFoot(msg){$("#hm-foot").textContent=msg||""}
+function hmStateUi(){
+  var l=$("#hm-live"),s=$("#hm-state");l.className="live"+(HM.state==="sse"?" sse":HM.state==="poll"?" poll":"");
+  s.textContent=HM.state==="sse"?"ŽIVĚ":HM.state==="poll"?"ŽIVĚ · polling 5 s":HM.state==="conn"?"PŘIPOJUJI…":HM.paused?"POZASTAVENO":"NEAKTIVNÍ";
+  var p=$("#hm-pause");p.textContent=HM.paused?"Obnovit":"Pozastavit";
+}
+function hmStop(){
+  if(HM.es){HM.es.close();HM.es=null}
+  clearInterval(HM.poll);HM.poll=null;clearInterval(HM.watch);HM.watch=null;clearTimeout(HM.retry);HM.retry=null;
+  HM.running=false;if(HM.raf){cancelAnimationFrame(HM.raf);HM.raf=0}HM.state="off";hmStateUi();
+}
+function hmPoll(){
+  HM.state="poll";hmStateUi();
+  var go=function(){api("/api/v1/heatmap?minutes="+HM.win).then(function(d){hmFoot("");hmSetFull(d)}).catch(function(e){hmFoot("Heatmapa: "+String(e.message||e))})};
+  go();HM.poll=setInterval(go,5000);
+  if(!sessionStorage.getItem("lf_token")&&window.EventSource)HM.retry=setTimeout(function(){if(hmWant()&&HM.poll){clearInterval(HM.poll);HM.poll=null;hmSse()}},60000);
+}
+function hmFallback(){
+  if(HM.es){HM.es.close();HM.es=null}clearInterval(HM.watch);HM.watch=null;
+  if(hmWant()&&!HM.poll)hmPoll();
+}
+function hmSse(){
+  HM.state="conn";hmStateUi();HM.lastMsg=Date.now();
+  var es=new EventSource("/api/v1/heatmap/stream?minutes="+HM.win);HM.es=es;
+  es.onopen=function(){HM.state="sse";hmStateUi()};
+  es.addEventListener("heatmap",function(e){HM.lastMsg=Date.now();HM.state="sse";hmStateUi();hmFoot("");try{hmSetFull(JSON.parse(e.data))}catch(x){}});
+  es.addEventListener("tail",function(e){HM.lastMsg=Date.now();try{hmTail(JSON.parse(e.data))}catch(x){}});
+  es.onerror=function(){hmFallback()};
+  HM.watch=setInterval(function(){if(Date.now()-HM.lastMsg>15000)hmFallback()},5000);
+}
+function hmSync(){
+  var card=$("#hm-card");card.classList.toggle("hide",!(me&&me.allow_status));
+  if(!hmWant()){hmStop();hmStateUi();return}
+  if(!HM.es&&!HM.poll){if(!sessionStorage.getItem("lf_token")&&window.EventSource)hmSse();else hmPoll()}
+  if(!HM.running){HM.running=true;HM.raf=requestAnimationFrame(hmLoop)}
+  hmRedraw();
+}
+function hmLoop(t){HM.raf=0;if(!HM.running)return;if(t-HM.last>=120){HM.last=t;hmDraw()}HM.raf=requestAnimationFrame(hmLoop)}
+function hmRedraw(){if(!HM.running)hmDraw()}
+function hmColors(){
+  var cs=getComputedStyle(document.documentElement),g=function(n){return cs.getPropertyValue(n).trim()};
+  HM.col={light:document.documentElement.getAttribute("data-theme")==="light",empty:g("--panel2"),fg:g("--fg"),mut:g("--mut"),line:g("--line"),acc:g("--acc"),panel:g("--panel")};
+}
+function lerp3(st,t){
+  var n=st.length-1,x=Math.max(0,Math.min(1,t))*n,i=Math.min(n-1,Math.floor(x)),f=x-i,a=st[i],b=st[i+1];
+  return "rgb("+Math.round(a[0]+(b[0]-a[0])*f)+","+Math.round(a[1]+(b[1]-a[1])*f)+","+Math.round(a[2]+(b[2]-a[2])*f)+")";
+}
+var RAMP_D=[[34,62,98],[44,112,184],[86,196,228]],RAMP_L=[[200,220,243],[104,160,220],[22,92,172]];
+var ZRAMP_D=[[36,84,72],[96,160,70],[232,200,64]],ZRAMP_L=[[208,232,214],[150,196,96],[196,150,10]];
+var ANOM=[[246,168,52],[240,96,48],[224,36,48]];
+function rawT(v){return Math.log(1+v)/Math.log(1+HM.maxRaw)}
+function cellFill(c,live){
+  var L=HM.col.light,raw=c[0],fwd=c[1],sc=c[2],an=c[3];
+  if(an)return lerp3(ANOM,(sc-4)/8);
+  if(HM.mode==="z"){
+    if(raw<0&&fwd<=0)return null;
+    if(raw===0&&fwd===0)return null;
+    return lerp3(L?ZRAMP_L:ZRAMP_D,sc/4);
+  }
+  var v=raw<0?fwd:raw;if(v<=0)return null;
+  return lerp3(L?RAMP_L:RAMP_D,0.12+0.88*rawT(v));
+}
+function hmGeo(W,R){
+  var cx=document.createElement("canvas").getContext("2d");cx.font="12px system-ui,sans-serif";var lw=70;
+  HM.hosts.forEach(function(h){lw=Math.max(lw,cx.measureText(h).width+14)});lw=Math.min(190,Math.ceil(lw));
+  var N=HM.minutes.length||1,rh=R>30?15:R>18?18:22,pad=8,top=6,axis=26;
+  return {lw:lw,pad:pad,top:top,axis:axis,rh:rh,cw:(W-lw-pad)/N,N:N,R:R,W:W,H:top+Math.max(R,3)*rh+axis};
+}
+function hmDraw(){
+  if(!HM.col)hmColors();
+  var cv=$("#hm-cv"),wrap=$("#hm-wrap"),W=wrap.clientWidth;if(!W||tab!=="status")return;
+  var C=HM.col,hosts=HM.hosts,R=hosts.length,N=HM.minutes.length,G=hmGeo(W,R),dpr=window.devicePixelRatio||1;
+  HM.geo=G;
+  if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(G.H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(G.H*dpr);cv.style.height=G.H+"px"}
+  var x=cv.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,G.H);
+  var nowS=hmNow()/1000,pulse=0.5+0.5*Math.sin(Date.now()/450);
+  x.font="12px system-ui,-apple-system,'Segoe UI',sans-serif";x.textBaseline="middle";
+  if(!N||!R){x.fillStyle=C.mut;x.textAlign="left";x.fillText(N?"V tomto okně není žádná aktivita.":"Čekám na data…",G.lw,G.top+22);return}
+  var i,r,j,cw=G.cw,pw=cw*N;
+  for(r=0;r<R;r++){
+    var y=G.top+r*G.rh,row=HM.rows[hosts[r]],hot=HM.hover&&HM.hover.r===r;
+    x.fillStyle=hot?C.fg:C.mut;x.textAlign="right";
+    var lab=hosts[r];while(lab.length>3&&x.measureText(lab).width>G.lw-12)lab=lab.slice(0,-2)+"…";
+    x.fillText(lab,G.lw-8,y+G.rh/2);
+    for(i=0;i<N;i++){
+      var c=[row[i*HS],row[i*HS+1],row[i*HS+2],row[i*HS+3],row[i*HS+4]],cx0=G.lw+i*cw,w=Math.max(1,cw-(cw>4?1:0)),h=G.rh-(G.rh>8?1:0);
+      var live=c[0]<0,f=cellFill(c,live);
+      x.fillStyle=C.empty;x.globalAlpha=C.light?0.7:0.55;x.fillRect(cx0,y,w,h);x.globalAlpha=1;
+      if(f){x.fillStyle=f;if(live&&!c[3])x.globalAlpha=0.55+0.25*pulse;x.fillRect(cx0,y,w,h);x.globalAlpha=1}
+      if(HM.mode==="z"&&c[1]>0){x.fillStyle=C.light?"rgba(0,0,0,.55)":"rgba(255,255,255,.75)";x.fillRect(cx0,y+h-2,w*Math.min(1,Math.log(1+c[1])/Math.log(1+200)),2)}
+      if(c[3]){x.strokeStyle=C.light?"rgba(120,0,10,.85)":"rgba(255,255,255,.7)";x.lineWidth=1;x.strokeRect(cx0+.5,y+.5,w-1,h-1)}
+      if(c[4]>0&&w>=4){x.fillStyle="#ff2d55";x.beginPath();x.moveTo(cx0+w-6,y);x.lineTo(cx0+w,y);x.lineTo(cx0+w,y+6);x.closePath();x.fill()}
+    }
+  }
+  var bot=G.top+R*G.rh,step=1,steps=[1,2,5,10,15,30,60];
+  for(j=0;j<steps.length;j++){step=steps[j];if(step*cw>=46)break}
+  x.textAlign="center";x.fillStyle=C.mut;x.strokeStyle=C.line;x.lineWidth=1;
+  for(i=0;i<N;i++){
+    var m=+hmHM(HM.minutes[i]).split(":")[1];
+    if(i===N-1||m%step!==0||(N-1-i)*cw<72)continue;
+    var tx=G.lw+i*cw+cw/2;x.beginPath();x.moveTo(tx+.5,bot+1);x.lineTo(tx+.5,bot+5);x.stroke();x.fillText(hmHM(HM.minutes[i]),tx,bot+14);
+  }
+  /* live minute: progress sweep + pulsing frame + "now" marker */
+  var lx=G.lw+(N-1)*cw,el0=Math.max(0,Math.min(1,(nowS-HM.minutes[N-1])/60));
+  x.fillStyle=C.acc;x.globalAlpha=0.07+0.06*pulse;x.fillRect(lx,G.top,Math.max(1,cw*el0),R*G.rh);x.globalAlpha=1;
+  x.strokeStyle=C.acc;x.globalAlpha=0.45+0.4*pulse;x.lineWidth=1.5;x.strokeRect(lx+.5,G.top-1+.5,Math.max(1,cw-1),R*G.rh+1);x.globalAlpha=1;
+  x.fillStyle=C.acc;x.textAlign="right";x.fillText("nyní "+hmHM(nowS),G.lw+pw,bot+14);
+  if(HM.hover){var hx=G.lw+HM.hover.i*cw,hy=G.top+HM.hover.r*G.rh;x.strokeStyle=C.fg;x.lineWidth=1.5;x.strokeRect(hx+.5,hy+.5,Math.max(1,cw-1),G.rh-1)}
+}
+function hmLegend(){
+  var l=$("#hm-leg");clear(l);var L=HM.col?HM.col.light:false,z=HM.mode==="z",ramp=z?(L?ZRAMP_L:ZRAMP_D):(L?RAMP_L:RAMP_D);
+  [["klid",null],["běžný provoz",lerp3(ramp,z?0.45:0.45)],["zvýšený",lerp3(ramp,1)],["anomálie",lerp3(ANOM,.5)]].forEach(function(p){
+    var i=el("i");i.style.background=p[1]||(HM.col?HM.col.empty:"transparent");l.appendChild(i);l.appendChild(el("span",null,p[0]))});
+  var t=el("span",null,"◥ kritická");t.style.color="#ff2d55";l.appendChild(t);
+}
+function hmHit(ev){
+  var G=HM.geo;if(!G||!HM.minutes.length)return null;
+  var b=$("#hm-cv").getBoundingClientRect(),px=ev.clientX-b.left,py=ev.clientY-b.top;
+  var i=Math.floor((px-G.lw)/G.cw),r=Math.floor((py-G.top)/G.rh);
+  if(i<0||i>=G.N||r<0||r>=HM.hosts.length)return null;return {i:i,r:r,px:px,py:py};
+}
+function hmTip(ev){
+  var h=hmHit(ev),tip=$("#hm-tip");HM.hover=h?{i:h.i,r:h.r}:null;
+  if(!h){tip.classList.add("hide");hmRedraw();return}
+  var host=HM.hosts[h.r],row=HM.rows[host],o=h.i*HS,m=HM.minutes[h.i];
+  clear(tip);var b=el("b",null,host);tip.appendChild(b);
+  var add=function(t,cls){tip.appendChild(el("br"));tip.appendChild(el("span",cls,t))};
+  add(hmHM(m)+"–"+hmHM(m+60)+" (Praha)","mut");
+  add("raw událostí: "+(row[o]<0?"probíhá minuta, zatím neuzavřeno":nf(row[o])));
+  add("propuštěno: "+nf(row[o+1])+(row[o+4]>0?" (z toho kritických "+nf(row[o+4])+")":""));
+  add("z-skóre (max |z|): "+e2(row[o+2]));
+  add("anomálie: "+(row[o+3]?"ANO":"ne"),row[o+3]?"bad":"ok");
+  tip.classList.remove("hide");
+  var w=$("#hm-wrap").clientWidth,tw=tip.offsetWidth,tx=h.px+14;if(tx+tw>w)tx=h.px-tw-14;if(tx<0)tx=0;
+  tip.style.left=tx+"px";tip.style.top=Math.max(0,h.py+14)+"px";hmRedraw();
+}
+$("#hm-wrap").addEventListener("mousemove",hmTip);
+$("#hm-wrap").addEventListener("mouseleave",function(){HM.hover=null;$("#hm-tip").classList.add("hide");hmRedraw()});
+function segSet(id,attr,val){document.querySelectorAll("#"+id+" button").forEach(function(b){b.classList.toggle("on",b.dataset[attr]==String(val))})}
+document.querySelectorAll("#hm-mode button").forEach(function(b){b.addEventListener("click",function(){
+  HM.mode=b.dataset.m;try{localStorage.setItem("lf_hm_mode",HM.mode)}catch(e){}segSet("hm-mode","m",HM.mode);hmLegend();hmRedraw()})});
+document.querySelectorAll("#hm-win button").forEach(function(b){b.addEventListener("click",function(){
+  HM.win=+b.dataset.w;try{localStorage.setItem("lf_hm_win",HM.win)}catch(e){}segSet("hm-win","w",HM.win);hmStop();hmSync()})});
+$("#hm-pause").addEventListener("click",function(){HM.paused=!HM.paused;hmStop();hmSync();hmStateUi()});
+document.addEventListener("visibilitychange",hmSync);
+if(window.ResizeObserver)new ResizeObserver(function(){hmRedraw()}).observe($("#hm-wrap"));
+new MutationObserver(function(){hmColors();hmLegend();hmRedraw()}).observe(document.documentElement,{attributes:true,attributeFilter:["data-theme"]});
+hmColors();hmLegend();segSet("hm-mode","m",HM.mode);segSet("hm-win","w",HM.win);hmStateUi();
+
+$("#win").addEventListener("change",load);$("#auto").addEventListener("change",function(){sched();localStorage.setItem("lf_auto",this.checked?"1":"0")});
+$("#f-go").addEventListener("click",load);["f-host","f-q"].forEach(function(i){$("#"+i).addEventListener("keydown",function(e){if(e.key==="Enter")load()})});
+["f-reason","f-limit"].forEach(function(i){$("#"+i).addEventListener("change",load)});
+$("#evrows").addEventListener("click",function(e){var tr=e.target.closest("tr");if(tr&&tr.dataset.i!==undefined)pick(+tr.dataset.i)});
+$("#token").addEventListener("change",function(){if(this.value)sessionStorage.setItem("lf_token",this.value);else sessionStorage.removeItem("lf_token");load()});
+function theme(t){document.documentElement.setAttribute("data-theme",t);localStorage.setItem("lf_theme",t)}
+$("#theme").addEventListener("click",function(){theme(document.documentElement.getAttribute("data-theme")==="dark"?"light":"dark")});
+var st=localStorage.getItem("lf_theme");theme(st||(window.matchMedia&&matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"));
+if(localStorage.getItem("lf_auto")==="0")$("#auto").checked=false;
+initViewer().then(function(){var h0=location.hash.replace('#','');if(h0==='events'||(h0==='status'&&me&&me.allow_status)){document.querySelector('nav button[data-tab='+h0+']').click()}else{load()}});
+sched();
+})();
+</script>
+</body>
+</html>

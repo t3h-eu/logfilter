@@ -1,0 +1,11 @@
+# Copy every incoming syslog line from your central rsyslog archive host to LogFilter (TCP 5514).
+# Disk-assisted queue (max 2 GB in /var/spool/rsyslog); timeoutEnqueue=0 ensures the main archive
+# queue is never blocked if LogFilter is unreachable.
+template(name="LogfilterRFC5424" type="string"
+         string="<%PRI%>1 %TIMESTAMP:::date-rfc3339% %HOSTNAME% %APP-NAME% - - - %syslogtag%%msg:::drop-last-lf%\n")
+action(type="omfwd" name="logfilter_tee" target="192.0.2.10" port="5514" protocol="tcp"
+       template="LogfilterRFC5424"
+       action.resumeRetryCount="-1" action.resumeInterval="10"
+       queue.type="LinkedList" queue.size="20000" queue.dequeueBatchSize="500"
+       queue.filename="fwd_logfilter" queue.maxDiskSpace="2g" queue.maxFileSize="64m"
+       queue.saveOnShutdown="on" queue.timeoutEnqueue="0")

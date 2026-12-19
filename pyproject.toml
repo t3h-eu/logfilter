@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "logfilter"
+version = "0.1.0"
+description = "Lightweight SIEM and dynamic-baseline (EWMA z-score) log pre-filter with live SSE heatmap and on-demand raw archive backfill"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.11"
+authors = [
+  { name = "t3h-eu" }
+]
+keywords = ["siem", "syslog", "vector", "anomaly-detection", "ewma", "fastapi", "log-management"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: System :: Logging",
+  "Topic :: System :: Monitoring",
+]
+dependencies = [
+  "fastapi>=0.115.0,<1.0.0",
+  "uvicorn[standard]>=0.30.0,<1.0.0",
+  "pydantic>=2.8.0,<3.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/t3h-eu/logfilter"
+Repository = "https://github.com/t3h-eu/logfilter"
+Issues = "https://github.com/t3h-eu/logfilter/issues"
+
+[tool.setuptools.packages.find]
+include = ["logfilter*"]
+
+[tool.setuptools.package-data]
+logfilter = ["ui/*.html", "ui/*.svg"]

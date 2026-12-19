@@ -1,0 +1,128 @@
+# LogFilter - Vector ingest, normalization, and template enrichment
+# Input A: syslog TCP 5514 (RFC 5424 / RFC 3164)
+# Input B: NDJSON files in /srv/logfilter/in/json/<source>/*.ndjson
+# Output : HTTP -> logfilter-scorer http://127.0.0.1:9600/ingest (disk buffer)
+#          Prometheus metrics on 127.0.0.1:9598
+data_dir: /var/lib/vector
+api:
+  enabled: false
+
+sources:
+  syslog_in:
+    type: syslog
+    mode: tcp
+    address: 0.0.0.0:5514
+    max_length: 262144
+  json_in:
+    type: file
+    include: ["/srv/logfilter/in/json/**/*.ndjson"]
+    read_from: beginning
+    remove_after_secs: 300
+    ignore_older_secs: 1209600
+    max_line_bytes: 262144
+    fingerprint:
+      strategy: device_and_inode
+  vector_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 15
+
+transforms:
+  norm_syslog:
+    type: remap
+    inputs: [syslog_in]
+    source: |
+      ts = timestamp(.timestamp) ?? now()
+      host = to_string(.hostname) ?? "unknown"
+      sev = to_string(.severity) ?? "info"
+      app = to_string(.appname) ?? ""
+      peer = to_string(.source_ip) ?? ""
+      msg = to_string(.message) ?? ""
+      . = {
+        "@timestamp": format_timestamp!(ts, format: "%Y-%m-%dT%H:%M:%S%.6fZ", timezone: "UTC"),
+        "host": {"name": host},
+        "log": {"source": "syslog", "peer": peer, "syslog": {"appname": app, "severity": sev}},
+        "event": {"severity": sev},
+        "message": msg
+      }
+
+  norm_json:
+    type: remap
+    inputs: [json_in]
+    source: |
+      f = to_string(.file) ?? ""
+      line = to_string(.message) ?? ""
+      src = "default"
+      m, err = parse_regex(f, r'^/srv/logfilter/in/json/(?P<src>[^/]+)/')
+      if err == null && is_string(m.src) { src = string!(m.src) }
+      obj = {}
+      p, perr = parse_json(line)
+      if perr == null && is_object(p) { obj = object!(p) } else { obj = {"message": line} }
+      tsr = obj."@timestamp"
+      if tsr == null { tsr = obj.timestamp }
+      tss = to_string(tsr) ?? ""
+      ts = parse_timestamp(tss, "%+") ?? parse_timestamp(tss, "%Y-%m-%dT%H:%M:%S%.fZ") ?? parse_timestamp(tss, "%Y-%m-%d %H:%M:%S") ?? now()
+      host = "unknown"
+      if is_string(obj.host) { host = string!(obj.host) } else if is_string(obj.host.name) { host = string!(obj.host.name) } else if is_string(obj.hostname) { host = string!(obj.hostname) }
+      sev = "info"
+      if is_string(obj.severity) { sev = downcase(string!(obj.severity)) } else if is_string(obj.event.severity) { sev = downcase(string!(obj.event.severity)) } else if is_string(obj.level) { sev = downcase(string!(obj.level)) }
+      msg = line
+      if is_string(obj.message) { msg = string!(obj.message) }
+      . = {
+        "@timestamp": format_timestamp!(ts, format: "%Y-%m-%dT%H:%M:%S%.6fZ", timezone: "UTC"),
+        "host": {"name": host},
+        "log": {"source": "json:" + src, "file": f},
+        "event": {"severity": sev},
+        "message": msg,
+        "json": obj
+      }
+
+  enrich:
+    type: remap
+    inputs: [norm_syslog, norm_json]
+    source: |
+      msg = to_string(.message) ?? ""
+      tpl = ""
+      if contains(msg, "devname=") && contains(msg, "logid=") {
+        kv = parse_key_value(msg, key_value_delimiter: "=", field_delimiter: " ") ?? {}
+        .fg = compact({
+          "type": kv.type, "subtype": kv.subtype, "level": kv.level, "action": kv.action,
+          "srcip": kv.srcip, "srcport": kv.srcport, "dstip": kv.dstip, "dstport": kv.dstport,
+          "service": kv.service, "proto": kv.proto, "policyid": kv.policyid, "srcintf": kv.srcintf,
+          "dstintf": kv.dstintf, "devname": kv.devname, "logid": kv.logid, "app": kv.app,
+          "msg": kv.msg, "user": kv.user, "eventtime": kv.eventtime
+        })
+        lvl = to_string(kv.level) ?? ""
+        if lvl != "" { .event.severity = lvl }
+        tpl = "fg/" + (to_string(kv.type) ?? "-") + "/" + (to_string(kv.subtype) ?? "-") + "/" + (to_string(kv.action) ?? "-") + "/" + (to_string(kv.level) ?? "-")
+        if is_string(kv.logdesc) { tpl = tpl + "/" + string!(kv.logdesc) }
+      } else {
+        t = replace(msg, r'\b\d{1,3}(?:\.\d{1,3}){3}\b', "<IP>")
+        t = replace(t, r'\b[0-9a-fA-F:]{12,}\b', "<HEX>")
+        t = replace(t, r'\d+', "<N>")
+        app = to_string(.log.syslog.appname) ?? ""
+        tpl = "msg/" + app + "/" + truncate(t, 160)
+      }
+      .logfilter.template = tpl
+      .logfilter.template_id = slice!(md5(tpl), 0, 12)
+
+sinks:
+  scorer:
+    type: http
+    inputs: [enrich]
+    uri: http://127.0.0.1:9600/ingest
+    method: post
+    encoding:
+      codec: json
+    batch:
+      max_events: 2000
+      timeout_secs: 1
+    request:
+      timeout_secs: 30
+    buffer:
+      type: disk
+      max_size: 1073741824
+      when_full: block
+  metrics_prom:
+    type: prometheus_exporter
+    inputs: [vector_metrics]
+    address: 127.0.0.1:9598

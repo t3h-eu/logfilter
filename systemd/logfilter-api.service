@@ -1,0 +1,22 @@
+[Unit]
+Description=LogFilter - Lightweight SIEM dashboard, live heatmap and backfill REST API (:8443)
+After=network-online.target logfilter-scorer.service rsyslog.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=logfilter
+Group=logfilter
+ExecStart=/opt/logfilter/venv/bin/python3 /opt/logfilter/logfilter/api.py
+Restart=on-failure
+RestartSec=5
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/logfilter
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

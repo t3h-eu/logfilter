@@ -1,0 +1,12 @@
+[Unit]
+Description=LogFilter - hand off closed hourly NDJSON spool files to out/ready
+
+[Service]
+Type=oneshot
+User=logfilter
+Group=logfilter
+UMask=0027
+ExecStart=/opt/logfilter/venv/bin/python3 /usr/local/sbin/logfilter-handoff
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/logfilter

@@ -1,0 +1,15 @@
+[Unit]
+Description=LogFilter - index remote raw archive files for incident backfill
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=logfilter
+Group=logfilter
+ExecStart=/opt/logfilter/venv/bin/python3 /opt/logfilter/logfilter/indexer.py
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/logfilter

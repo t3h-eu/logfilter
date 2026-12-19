@@ -1,0 +1,9 @@
+# Optional local rsyslog receiver on the LogFilter host for RFC 5424 output (127.0.0.1:1514/tcp).
+module(load="imtcp")
+template(name="LogfilterSinkFile" type="string" string="/srv/logfilter/out/poc-sink/syslog/%$year%%$month%%$day%.log")
+template(name="LogfilterRawLine" type="string" string="%rawmsg%\n")
+ruleset(name="logfilter_sink") {
+    action(type="omfile" dynaFile="LogfilterSinkFile" template="LogfilterRawLine"
+           fileOwner="logfilter" fileGroup="logfilter" fileCreateMode="0640" dirCreateMode="0750")
+}
+input(type="imtcp" port="1514" address="127.0.0.1" ruleset="logfilter_sink")

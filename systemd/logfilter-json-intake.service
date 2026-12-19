@@ -1,0 +1,12 @@
+[Unit]
+Description=LogFilter - NDJSON drop-in intake and archive hardlinks
+
+[Service]
+Type=oneshot
+User=root
+Group=logfilter
+UMask=0002
+ExecStart=/opt/logfilter/venv/bin/python3 /usr/local/sbin/logfilter-json-intake
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/logfilter
