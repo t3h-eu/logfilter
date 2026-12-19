@@ -56,7 +56,8 @@ Copy from [`config/api.json.example`](../config/api.json.example). Set `LOGFILTE
 | `backfill_job_timeout_secs` | `600` | Overall wall-clock timeout for a backfill job |
 | `stats_cache_max` | `64` | Maximum in-memory `/api/v1/stats` cache entries (LRU) |
 | `stats_req_per_min` | `30` | Per-viewer rate limit for `/api/v1/stats` |
-| *(stats incremental cache)* | `$LOGFILTER_BASE/state/stats-cache/` | On-disk per-file SQLite cache used by `logfilter-stats` and `/api/v1/stats`. Strings are interned and queries aggregate in SQL so cache size and RSS stay bounded. Override with `LOGFILTER_STATS_CACHE` or `logfilter-stats --cache-dir`. The directory lives under `LOGFILTER_BASE` so Docker `read_only: true` and systemd `ReadWritePaths=/srv/logfilter` keep working. |
+| `stats_timeout_secs` | `300` | Wall-clock timeout for the `logfilter-stats` subprocess used by `/api/v1/stats`. Cold multi-day cache builds and `recompute=full` can exceed the old 90 s limit; raise this if needed. Override with `LOGFILTER_STATS_TIMEOUT_SECS`. |
+| *(stats incremental cache)* | `$LOGFILTER_BASE/state/stats-cache/` | On-disk per-file SQLite cache (`*.v4.sqlite`) used by `logfilter-stats` and `/api/v1/stats`. Events are stored as 1-minute rollup tables; strings are interned and queries aggregate those rollups so warm 7d/30d queries stay sub-second while cache size and RSS stay bounded. Cached event windows snap to 60 s minutes when `since`/`until` fall mid-minute. `--no-cache` still uses exact timestamps. Override the directory with `LOGFILTER_STATS_CACHE` or `logfilter-stats --cache-dir`. The directory lives under `LOGFILTER_BASE` so Docker `read_only: true` and systemd `ReadWritePaths=/srv/logfilter` keep working. Legacy `*.v2.json` / `*.v3.sqlite` cache files are removed on prune. |
 | `archive_ssh_host` | `""` | Optional remote raw-log archive host (empty disables SSH check/backfill) |
 | `archive_ssh_port` | `22` | SSH port on remote archive host |
 | `archive_ssh_user` | `logread` | Restricted SSH user on remote archive host |
@@ -66,7 +67,7 @@ Copy from [`config/api.json.example`](../config/api.json.example). Set `LOGFILTE
 
 Backfill `filter.regex` is compiled with Google RE2 (linear time). If RE2 is unavailable, the `regex` module is used with a per-line timeout. Standard-library `re` is not used for user patterns.
 
-**Environment overrides:** `LOGFILTER_API_CONFIG`, `LOGFILTER_BASE`, `LOGFILTER_API_LISTEN`, `LOGFILTER_API_PORT`, `LOGFILTER_TLS_CERT`, `LOGFILTER_TLS_KEY`, `LOGFILTER_TOKENS_FILE`, `LOGFILTER_TENANTS_FILE`, `LOGFILTER_UI_DIR`, `LOGFILTER_OPEN_READ_FROM` (comma-separated), `LOGFILTER_SYSLOG_HOST`, `LOGFILTER_SYSLOG_PORT`, `LOGFILTER_ARCHIVE_SSH_HOST`, `LOGFILTER_ARCHIVE_SSH_PORT`, `LOGFILTER_ARCHIVE_SSH_USER`, `LOGFILTER_ARCHIVE_SSH_KEY`, `LOGFILTER_ARCHIVE_KNOWN_HOSTS`, `LOGFILTER_ARCHIVE_DIR`, `LOGFILTER_STATS_CACHE`.
+**Environment overrides:** `LOGFILTER_API_CONFIG`, `LOGFILTER_BASE`, `LOGFILTER_API_LISTEN`, `LOGFILTER_API_PORT`, `LOGFILTER_TLS_CERT`, `LOGFILTER_TLS_KEY`, `LOGFILTER_TOKENS_FILE`, `LOGFILTER_TENANTS_FILE`, `LOGFILTER_UI_DIR`, `LOGFILTER_OPEN_READ_FROM` (comma-separated), `LOGFILTER_SYSLOG_HOST`, `LOGFILTER_SYSLOG_PORT`, `LOGFILTER_ARCHIVE_SSH_HOST`, `LOGFILTER_ARCHIVE_SSH_PORT`, `LOGFILTER_ARCHIVE_SSH_USER`, `LOGFILTER_ARCHIVE_SSH_KEY`, `LOGFILTER_ARCHIVE_KNOWN_HOSTS`, `LOGFILTER_ARCHIVE_DIR`, `LOGFILTER_STATS_CACHE`, `LOGFILTER_STATS_TIMEOUT_SECS`.
 
 ## 3. Bearer Tokens (`/etc/logfilter/api_tokens.json`)
 

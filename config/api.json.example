@@ -16,6 +16,7 @@
   "rate_eps_default": 200,
   "rate_eps_max": 1000,
   "req_per_min": 10,
+  "stats_timeout_secs": 300,
   "archive_ssh_host": "",
   "archive_ssh_port": 22,
   "archive_ssh_user": "logread",

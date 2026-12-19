@@ -1,0 +1,23 @@
+[Unit]
+Description=LogFilter - pre-warm the incremental SQLite stats cache for Overview queries
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=logfilter
+Group=logfilter
+ExecStart=/usr/local/bin/logfilter-stats --since -7d --json --top 15 --base /srv/logfilter
+StandardOutput=null
+UMask=0027
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/srv/logfilter

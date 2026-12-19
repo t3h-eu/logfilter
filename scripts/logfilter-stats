@@ -11,9 +11,14 @@ per closed 60 s window and source/host) and <LOGFILTER_BASE>/state/counters.json
 Incremental mode (default) keeps a per-file SQLite cache under
 <LOGFILTER_BASE>/state/stats-cache/, keyed by (dev, ino, size, mtime_ns). Unchanged files are
 reused; appended plain files are parsed from the last complete line; rotated, rewritten, gzipped,
-or deleted files are invalidated. Strings are interned and query-time filters (sliding since/until,
-tenant AND-scope, host/source) are applied with SQL aggregations so the numbers match a full scan
-without loading a per-record JSON blob into memory.
+or deleted files are invalidated. Strings are interned. Events are stored as 1-minute rollup
+tables keyed by (minute, host, source, ...); query-time filters (sliding since/until, tenant
+AND-scope, host/source) aggregate those rollups so warm 7d/30d queries stay sub-second without
+loading a per-record JSON blob or scanning one SQLite row per event.
+
+Cached queries snap event windows to 60-second minutes: a bound that falls mid-minute includes
+the whole minute (`minute >= since_us // 60e6` and `minute <= until_us // 60e6`). That matches
+the scorer's 60 s EPS windows. `--no-cache` still uses exact event timestamps.
 
 Usage:
   logfilter-stats [--since SPEC] [--until SPEC] [--top N] [--json]
@@ -33,7 +38,7 @@ BASE = os.environ.get("LOGFILTER_BASE", "/srv/logfilter")
 TENANTS = os.environ.get("LOGFILTER_TENANTS_FILE", "/etc/logfilter/tenants.json")
 DIMS = {"source": ("log", "source"), "host": ("host", "name"), "severity": ("event", "severity"),
         "reason": ("logfilter", "reason"), "incident": ("incident", "id"), "decision": ("logfilter", "decision")}
-CACHE_SCHEMA = 3
+CACHE_SCHEMA = 4
 CACHE_DIR_MODE, CACHE_FILE_MODE = 0o750, 0o640
 CACHE_ENTRY_RE = re.compile(r"^[^/\\]+\.ndjson(?:\.gz)?\.v\d+\.(?:json|sqlite)$")
 CACHE_TMP_RE = re.compile(
@@ -43,13 +48,18 @@ CACHE_SCHEMA_COLS = {
     "meta": {"k", "v"},
     "str": {"id", "v"},
     "tpl": {"id", "tid", "text"},
-    "events": {"t_us", "et_delta", "host", "source", "reason", "incident", "severity", "decision", "template", "fg"},
+    "evt_min": {"minute", "host", "source", "reason", "incident", "severity", "decision",
+                "cnt", "min_ts_us", "max_ts_us", "min_fa_us", "max_fa_us"},
+    "tpl_min": {"minute", "host", "source", "incident", "template", "cnt"},
+    "fg_min": {"minute", "host", "source", "incident", "fg", "cnt"},
     "summaries": {"ws_us", "host", "source", "count", "fwd", "drop_n", "wd", "anom", "score", "wid", "rs"},
 }
 INTERN_CACHE_MAX = 4096
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 INSERT_BATCH = 2000
+ROLLUP_FLUSH_KEYS = 4000
 NULL_ID = -1
+US_PER_MIN = 60_000_000
 
 
 def parse_time(s, now):
@@ -289,18 +299,39 @@ def init_schema(conn):
             tid TEXT NOT NULL UNIQUE,
             text TEXT NOT NULL
         );
-        CREATE TABLE events (
-            t_us INTEGER NOT NULL,
-            et_delta INTEGER,
-            host INTEGER,
-            source INTEGER,
-            reason INTEGER,
-            incident INTEGER,
-            severity INTEGER,
-            decision INTEGER,
-            template INTEGER,
-            fg INTEGER
-        );
+        CREATE TABLE evt_min (
+            minute INTEGER NOT NULL,
+            host INTEGER NOT NULL,
+            source INTEGER NOT NULL,
+            reason INTEGER NOT NULL,
+            incident INTEGER NOT NULL,
+            severity INTEGER NOT NULL,
+            decision INTEGER NOT NULL,
+            cnt INTEGER NOT NULL,
+            min_ts_us INTEGER,
+            max_ts_us INTEGER,
+            min_fa_us INTEGER,
+            max_fa_us INTEGER,
+            PRIMARY KEY (minute, host, source, reason, incident, severity, decision)
+        ) WITHOUT ROWID;
+        CREATE TABLE tpl_min (
+            minute INTEGER NOT NULL,
+            host INTEGER NOT NULL,
+            source INTEGER NOT NULL,
+            incident INTEGER NOT NULL,
+            template INTEGER NOT NULL,
+            cnt INTEGER NOT NULL,
+            PRIMARY KEY (minute, host, source, incident, template)
+        ) WITHOUT ROWID;
+        CREATE TABLE fg_min (
+            minute INTEGER NOT NULL,
+            host INTEGER NOT NULL,
+            source INTEGER NOT NULL,
+            incident INTEGER NOT NULL,
+            fg INTEGER NOT NULL,
+            cnt INTEGER NOT NULL,
+            PRIMARY KEY (minute, host, source, incident, fg)
+        ) WITHOUT ROWID;
         CREATE TABLE summaries (
             ws_us INTEGER NOT NULL,
             host INTEGER,
@@ -314,7 +345,6 @@ def init_schema(conn):
             wid INTEGER,
             rs INTEGER
         );
-        CREATE INDEX events_t ON events(t_us);
         CREATE INDEX summaries_ws ON summaries(ws_us);
     """)
     conn.execute("PRAGMA user_version=%d" % CACHE_SCHEMA)
@@ -373,11 +403,35 @@ class StringInterner:
         return iid
 
 
+def _nid(value):
+    return NULL_ID if value is None else value
+
+
+def _min_opt(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a if a < b else b
+
+
+def _max_opt(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a if a > b else b
+
+
 class SqliteInserter:
     def __init__(self, conn):
         self.conn = conn
         self.interner = StringInterner(conn)
-        self.events, self.summaries = [], []
+        self.events = {}
+        self.templates = {}
+        self.subtypes = {}
+        self.summaries = []
+        self.pending = 0
 
     def add(self, rec):
         intern = self.interner.intern
@@ -392,7 +446,8 @@ class SqliteInserter:
                 intern(rec.get("wd", "?")), 1 if rec.get("anom") else 0,
                 rec.get("score", 0), intern(rec.get("wid")), intern(rec.get("rs") or ""),
             ))
-            if len(self.summaries) >= INSERT_BATCH:
+            self.pending += 1
+            if self.pending >= INSERT_BATCH or len(self.summaries) >= INSERT_BATCH:
                 self.flush()
             return
         t = ptime(rec.get("fa") or rec.get("ts"))
@@ -401,30 +456,74 @@ class SqliteInserter:
             return
         dims = rec.get("dims") or {}
         et = ptime(rec.get("ts"))
-        self.events.append((
-            t_us,
-            None if et is None else (to_us(et) - t_us),
-            intern(rec.get("h")), intern(rec.get("src")),
-            intern(rec.get("reason")), intern(rec.get("inc")),
-            intern(dims.get("severity")) if "severity" in dims else None,
-            intern(dims.get("decision")) if "decision" in dims else None,
-            self.interner.intern_template(rec.get("tid"), rec.get("tpl", "")),
-            intern(rec.get("fg")) if rec.get("fg") else None,
-        ))
-        if len(self.events) >= INSERT_BATCH:
+        et_us = None if et is None else to_us(et)
+        minute = t_us // US_PER_MIN
+        host, source = _nid(intern(rec.get("h"))), _nid(intern(rec.get("src")))
+        reason, incident = _nid(intern(rec.get("reason"))), _nid(intern(rec.get("inc")))
+        severity = _nid(intern(dims.get("severity")) if "severity" in dims else None)
+        decision = _nid(intern(dims.get("decision")) if "decision" in dims else None)
+        key = (minute, host, source, reason, incident, severity, decision)
+        prev = self.events.get(key)
+        if prev is None:
+            self.events[key] = [1, et_us, et_us, t_us, t_us]
+        else:
+            prev[0] += 1
+            prev[1] = _min_opt(prev[1], et_us)
+            prev[2] = _max_opt(prev[2], et_us)
+            prev[3] = _min_opt(prev[3], t_us)
+            prev[4] = _max_opt(prev[4], t_us)
+        tid = self.interner.intern_template(rec.get("tid"), rec.get("tpl", ""))
+        if tid is not None:
+            tkey = (minute, host, source, incident, tid)
+            self.templates[tkey] = self.templates.get(tkey, 0) + 1
+        fg = intern(rec.get("fg")) if rec.get("fg") else None
+        if fg is not None:
+            fkey = (minute, host, source, incident, fg)
+            self.subtypes[fkey] = self.subtypes.get(fkey, 0) + 1
+        self.pending += 1
+        if (self.pending >= INSERT_BATCH or len(self.events) >= ROLLUP_FLUSH_KEYS
+                or len(self.templates) >= ROLLUP_FLUSH_KEYS or len(self.subtypes) >= ROLLUP_FLUSH_KEYS):
             self.flush()
 
     def flush(self):
         if self.events:
             self.conn.executemany(
-                "INSERT INTO events(t_us, et_delta, host, source, reason, incident, severity, decision, template, fg) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)", self.events)
-            self.events = []
+                "INSERT INTO evt_min(minute, host, source, reason, incident, severity, decision, "
+                "cnt, min_ts_us, max_ts_us, min_fa_us, max_fa_us) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(minute, host, source, reason, incident, severity, decision) DO UPDATE SET "
+                "cnt = cnt + excluded.cnt, "
+                "min_ts_us = CASE WHEN min_ts_us IS NULL THEN excluded.min_ts_us "
+                "WHEN excluded.min_ts_us IS NULL THEN min_ts_us "
+                "WHEN excluded.min_ts_us < min_ts_us THEN excluded.min_ts_us ELSE min_ts_us END, "
+                "max_ts_us = CASE WHEN max_ts_us IS NULL THEN excluded.max_ts_us "
+                "WHEN excluded.max_ts_us IS NULL THEN max_ts_us "
+                "WHEN excluded.max_ts_us > max_ts_us THEN excluded.max_ts_us ELSE max_ts_us END, "
+                "min_fa_us = CASE WHEN min_fa_us IS NULL THEN excluded.min_fa_us "
+                "WHEN excluded.min_fa_us IS NULL THEN min_fa_us "
+                "WHEN excluded.min_fa_us < min_fa_us THEN excluded.min_fa_us ELSE min_fa_us END, "
+                "max_fa_us = CASE WHEN max_fa_us IS NULL THEN excluded.max_fa_us "
+                "WHEN excluded.max_fa_us IS NULL THEN max_fa_us "
+                "WHEN excluded.max_fa_us > max_fa_us THEN excluded.max_fa_us ELSE max_fa_us END",
+                [k + tuple(v) for k, v in self.events.items()])
+            self.events = {}
+        if self.templates:
+            self.conn.executemany(
+                "INSERT INTO tpl_min(minute, host, source, incident, template, cnt) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(minute, host, source, incident, template) DO UPDATE SET cnt = cnt + excluded.cnt",
+                [k + (n,) for k, n in self.templates.items()])
+            self.templates = {}
+        if self.subtypes:
+            self.conn.executemany(
+                "INSERT INTO fg_min(minute, host, source, incident, fg, cnt) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(minute, host, source, incident, fg) DO UPDATE SET cnt = cnt + excluded.cnt",
+                [k + (n,) for k, n in self.subtypes.items()])
+            self.subtypes = {}
         if self.summaries:
             self.conn.executemany(
                 "INSERT INTO summaries(ws_us, host, source, count, fwd, drop_n, wd, anom, score, wid, rs) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)", self.summaries)
             self.summaries = []
+        self.pending = 0
 
 
 def _as_int(v):
@@ -526,6 +625,7 @@ def rebuild_cache(cache_dir, path):
         if not write_meta_after_parse(conn, path, ident, offset):
             raise sqlite3.Error("cache identity changed during parse")
         conn.commit()
+        conn.execute("VACUUM")
     except Exception:
         conn.close()
         for leftover in (tmp, tmp + "-journal", tmp + "-wal", tmp + "-shm"):
@@ -783,6 +883,19 @@ class Accumulator:
         finally:
             conn.close()
 
+    def _rollup_filter(self, alias, inc_id):
+        where = ["%s.minute >= ?" % alias, "%s.minute <= ?" % alias]
+        args = [self.since_us // US_PER_MIN, self.until_us // US_PER_MIN]
+        if self.incident:
+            where.append("%s.incident = ?" % alias)
+            args.append(inc_id)
+        if self._filtered:
+            where.append(
+                "EXISTS (SELECT 1 FROM allow_pair p WHERE p.host = %s.host AND p.source = %s.source)"
+                % (alias, alias)
+            )
+        return " AND ".join(where), args
+
     def _add_sqlite_conn(self, conn):
         self._prepare_allow(conn)
         since_us, until_us = self.since_us, self.until_us
@@ -791,28 +904,16 @@ class Accumulator:
             row = conn.execute("SELECT id FROM str WHERE v=?", (str(self.incident),)).fetchone()
             inc_id = row[0] if row else -2
 
-        event_where = ["e.t_us >= ?", "e.t_us <= ?"]
-        event_args = [since_us, until_us]
-        if self.incident:
-            event_where.append("e.incident = ?")
-            event_args.append(inc_id)
-        if self._filtered:
-            event_where.append(
-                "EXISTS (SELECT 1 FROM allow_pair p WHERE p.host = COALESCE(e.host, ?) AND p.source = COALESCE(e.source, ?))"
-            )
-            event_args.extend([NULL_ID, NULL_ID])
-        ew = " AND ".join(event_where)
+        ew, event_args = self._rollup_filter("e", inc_id)
 
         backfill_id = None
         row_bf = conn.execute("SELECT id FROM str WHERE v=?", ("incident_backfill",)).fetchone()
         if row_bf:
             backfill_id = row_bf[0]
         row = conn.execute(
-            "SELECT COUNT(*), "
-            "COALESCE(SUM(CASE WHEN e.reason = ? THEN 1 ELSE 0 END), 0), "
-            "MIN(CASE WHEN e.et_delta IS NULL THEN NULL ELSE e.t_us + e.et_delta END), "
-            "MAX(CASE WHEN e.et_delta IS NULL THEN NULL ELSE e.t_us + e.et_delta END), "
-            "MAX(t_us) FROM events e WHERE " + ew,
+            "SELECT COALESCE(SUM(e.cnt), 0), "
+            "COALESCE(SUM(CASE WHEN e.reason = ? THEN e.cnt ELSE 0 END), 0), "
+            "MIN(e.min_ts_us), MAX(e.max_ts_us), MAX(e.max_fa_us) FROM evt_min e WHERE " + ew,
             [backfill_id if backfill_id is not None else -2] + event_args).fetchone()
         self.n_events += int(row[0] or 0)
         self.n_backfill += int(row[1] or 0)
@@ -829,23 +930,24 @@ class Accumulator:
         for d in self.dims:
             col = dim_col[d]
             for rec in conn.execute(
-                    "SELECT str.v AS k, COUNT(*) AS n FROM events e JOIN str ON str.id = e.%s "
-                    "WHERE %s AND e.%s IS NOT NULL GROUP BY e.%s" % (col, ew, col, col),
-                    event_args):
+                    "SELECT str.v AS k, COALESCE(SUM(e.cnt), 0) AS n FROM evt_min e JOIN str ON str.id = e.%s "
+                    "WHERE %s AND e.%s != ? GROUP BY e.%s" % (col, ew, col, col),
+                    event_args + [NULL_ID]):
                 if rec["k"] is not None:
                     self.by[d][str(rec["k"])] += int(rec["n"])
 
+        tw, targs = self._rollup_filter("e", inc_id)
         for rec in conn.execute(
-                "SELECT tpl.tid AS tid, tpl.text AS text, COUNT(*) AS n FROM events e "
-                "JOIN tpl ON tpl.id = e.template WHERE %s AND e.template IS NOT NULL GROUP BY e.template" % ew,
-                event_args):
+                "SELECT tpl.tid AS tid, tpl.text AS text, COALESCE(SUM(e.cnt), 0) AS n FROM tpl_min e "
+                "JOIN tpl ON tpl.id = e.template WHERE %s GROUP BY e.template" % tw,
+                targs):
             self.tpl[rec["tid"]] += int(rec["n"])
             self.tpl_text.setdefault(rec["tid"], rec["text"])
 
         for rec in conn.execute(
-                "SELECT str.v AS k, COUNT(*) AS n FROM events e JOIN str ON str.id = e.fg "
-                "WHERE %s AND e.fg IS NOT NULL GROUP BY e.fg" % ew,
-                event_args):
+                "SELECT str.v AS k, COALESCE(SUM(e.cnt), 0) AS n FROM fg_min e JOIN str ON str.id = e.fg "
+                "WHERE %s GROUP BY e.fg" % tw,
+                targs):
             if rec["k"]:
                 self.subtype[rec["k"]] += int(rec["n"])
 
@@ -906,10 +1008,13 @@ class Accumulator:
         self._filtered = False
         # Detect whether any host/source pair would be rejected; unfiltered queries skip the temp table.
         pairs = {}
-        for table in ("events", "summaries"):
+        for table, host_expr, src_expr in (
+                ("evt_min", "t.host", "t.source"),
+                ("summaries", "t.host", "t.source")):
             for row in conn.execute(
-                    "SELECT DISTINCT t.host AS host_id, h.v AS host, t.source AS source_id, s.v AS source "
-                    "FROM %s t LEFT JOIN str h ON h.id = t.host LEFT JOIN str s ON s.id = t.source" % table):
+                    "SELECT DISTINCT %s AS host_id, h.v AS host, %s AS source_id, s.v AS source "
+                    "FROM %s t LEFT JOIN str h ON h.id = t.host LEFT JOIN str s ON s.id = t.source"
+                    % (host_expr, src_expr, table)):
                 pairs[(row["host_id"], row["source_id"])] = (row["host"], row["source"])
         allowed = []
         rejected = False
