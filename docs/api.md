@@ -21,7 +21,7 @@
 - `GET /api/v1/stats?since=1h[&tenant=...][&source=...][&incremental=true|false][&recompute=full]`
   - `since`: `15m`, `1h`, `6h`, `24h`, or `7d`.
   - Returns EPS metrics (`current`, `avg`, `min`, `p95`, `max`), reduction ratios, window counts, top templates, and breakdowns by host, reason, severity, and source.
-  - Incremental sink parsing is enabled by default (`incremental=true`). Pass `incremental=false` or `recompute=full` to rescan every selected file and refresh the on-disk cache.
+  - Incremental sink parsing is enabled by default (`incremental=true`). Pass `incremental=false` or `recompute=full` to rescan every selected file and refresh the on-disk SQLite cache.
   - Admin responses include lightweight `cache` metadata (`mode`, `files_reused`, `files_parsed`, `files_appended`). Restricted tenants do not receive `cache` or `sink`.
   - Cached in a bounded LRU (64 entries). Rate-limited per viewer.
 - `GET /api/v1/events?limit=100[&reason=...][&host=...][&q=...][&tenant=...][&source=...]`

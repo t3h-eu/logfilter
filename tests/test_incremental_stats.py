@@ -98,6 +98,24 @@ def run_stats(base, extra=None, env=None):
     return json.loads(out)
 
 
+def run_stats_rss(base, extra=None):
+    """Run logfilter-stats and return (json, peak RSS KiB) for that child only."""
+    cmd = STATS + ["--base", str(base), "--json", "--top", "15"] + (extra or [])
+    wrapper = (
+        "import json,resource,subprocess,sys\n"
+        "p=subprocess.run(json.loads(sys.argv[1]),capture_output=True,text=True)\n"
+        "rss=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+        "sys.stdout.write(p.stdout)\n"
+        "sys.stderr.write(str(rss))\n"
+        "sys.exit(p.returncode)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", wrapper, json.dumps(cmd)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
+    return json.loads(proc.stdout), int(proc.stderr.strip() or "0")
+
+
 def comparable(data):
     return {k: data.get(k) for k in COMPARE_KEYS}
 
@@ -229,7 +247,7 @@ def test_append_new_delete_and_rotate(tmp_path):
     full = run_stats(base, ["--since", "2026-12-18T00:00:00Z", "--until", "2026-12-20T01:00:00Z", "--no-cache"])
     assert comparable(inc) == comparable(full)
     cache_dir = base / "state" / "stats-cache"
-    leftover = [p.name for p in cache_dir.glob("*.json")]
+    leftover = [p.name for p in cache_dir.iterdir() if p.is_file()]
     assert not any(n.startswith("20261218") for n in leftover)
 
     # Rotate plain file to gzip: old cache entry must not be reused for the new inode/name.
@@ -248,13 +266,16 @@ def test_schema_bump_and_corrupt_cache_fallback(tmp_path):
     seed_two_days(base)
     first = run_stats(base, ["--since", "-7d", "--incremental"])
     cache_dir = base / "state" / "stats-cache"
-    target = next(cache_dir.glob("20261219*.json"))
-    target.write_text("{not-json", encoding="utf-8")
+    target = next(cache_dir.glob("20261219*.sqlite"))
+    target.write_text("{not-sqlite", encoding="utf-8")
     recovered = run_stats(base, ["--since", "-7d", "--incremental"])
     assert comparable(recovered) == comparable(first)
-    payload = json.loads(target.read_text())
-    payload["schema"] = 0
-    target.write_text(json.dumps(payload), encoding="utf-8")
+    import sqlite3
+    conn = sqlite3.connect(target)
+    conn.execute("PRAGMA user_version=0")
+    conn.execute("UPDATE meta SET v='0' WHERE k='schema'")
+    conn.commit()
+    conn.close()
     bumped = run_stats(base, ["--since", "-7d", "--incremental"])
     assert comparable(bumped) == comparable(first)
     assert bumped["cache"]["files_parsed"] >= 1
@@ -295,15 +316,22 @@ def test_cache_files_are_private_and_atomic(tmp_path):
     assert cache_dir.is_dir()
     mode = stat.S_IMODE(cache_dir.stat().st_mode)
     assert mode & 0o007 == 0
-    files = list(cache_dir.glob("*.json"))
+    files = list(cache_dir.glob("*.sqlite"))
     assert files
+    import sqlite3
     for p in files:
         fmode = stat.S_IMODE(p.stat().st_mode)
         assert fmode & 0o007 == 0
-        data = json.loads(p.read_text())
-        assert data["schema"] == 2
-        assert {"dev", "ino", "size", "mtime_ns", "records", "prefix_sha256"} <= set(data)
+        conn = sqlite3.connect(p)
+        meta = dict(conn.execute("SELECT k, v FROM meta"))
+        conn.close()
+        assert meta["schema"] == "3"
+        assert {"dev", "ino", "size", "mtime_ns", "offset", "prefix_sha256"} <= set(meta)
+        assert "records" not in meta
     assert not list(cache_dir.glob("*.tmp*"))
+    assert not list(cache_dir.glob("*-journal"))
+    # Compact cache must not persist a per-record JSON blob.
+    assert not list(cache_dir.glob("*.json"))
 
 
 def test_api_incremental_flag_and_full_recompute(client, admin_headers, api_mod, tmp_path, monkeypatch):
@@ -337,10 +365,8 @@ def test_invalid_cached_records_are_rejected(tmp_path):
     seed_two_days(base)
     first = run_stats(base, ["--since", "-7d", "--incremental"])
     cache_dir = base / "state" / "stats-cache"
-    target = next(cache_dir.glob("20261219*.json"))
-    payload = json.loads(target.read_text())
-    payload["records"] = [None]
-    target.write_text(json.dumps(payload), encoding="utf-8")
+    target = next(cache_dir.glob("20261219*.sqlite"))
+    target.write_bytes(b"SQLite format 3\x00" + b"\x00" * 64)
     recovered = run_stats(base, ["--since", "-7d", "--incremental"])
     assert comparable(recovered) == comparable(first)
     assert recovered["cache"]["files_parsed"] >= 1
@@ -353,9 +379,12 @@ def test_prune_does_not_delete_unrelated_state_files(tmp_path):
     index = base / "state" / "raw-index.json"
     index.write_text('{"files":[]}\n', encoding="utf-8")
     before = counters.read_text()
+    unrelated_tmp = base / "state" / "settings.v1.tmp"
+    unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
     run_stats(base, ["--since", "-7d", "--incremental", "--cache-dir", str(base / "state")])
     assert counters.read_text() == before
     assert index.read_text() == '{"files":[]}\n'
+    assert unrelated_tmp.read_text() == "keep-me\n"
     assert (base / "state" / "jobs").exists() or True
 
 
@@ -428,3 +457,107 @@ def test_tenant_api_hides_cache_metadata(client, api_mod, sink_records):
     body = r.json()
     assert "cache" not in body
     assert "sink" not in body
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            total += p.stat().st_size
+    return total
+
+
+def test_high_cardinality_cache_stays_compact_and_low_memory(tmp_path):
+    """100k+ events and thousands of templates must not recreate the JSON-cache OOM."""
+    base = make_base(tmp_path)
+    sink = base / "out" / "poc-sink" / "20261219.ndjson"
+    n_events = 100_000
+    n_templates = 4000
+    n_hosts = 2500
+    start = datetime(2026, 12, 19, 0, 0, tzinfo=timezone.utc)
+    with sink.open("w", encoding="utf-8") as f:
+        for i in range(n_events):
+            ts = iso(start + timedelta(seconds=i % 86400, microseconds=i % 1000000))
+            host = "fw-%04d" % (i % n_hosts)
+            rec = event(ts, host, "syslog", template_id="tpl-%04d" % (i % n_templates),
+                        template="tmpl %d payload <N>" % (i % n_templates),
+                        fg={"type": "traffic", "subtype": "s%d" % (i % 50)} if i % 4 == 0 else None)
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            if i % 200 == 0:
+                f.write(json.dumps(summary(ts[:19] + "Z", host, "syslog"), separators=(",", ":")) + "\n")
+
+    inc, peak_kb = run_stats_rss(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--incremental"])
+    cache_dir = base / "state" / "stats-cache"
+    cache_bytes = _dir_size(cache_dir)
+    assert inc["events"]["forwarded"] == n_events
+    assert cache_bytes < 8 * 1024 * 1024, cache_bytes
+    assert peak_kb < 100 * 1024, peak_kb
+    assert not list(cache_dir.glob("*.json"))
+    sqlite_files = list(cache_dir.glob("*.sqlite"))
+    assert sqlite_files
+    # Cached query path must stay well below the production 984 MB JSON parse peak.
+    reused, reuse_kb = run_stats_rss(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--incremental"])
+    assert reused["cache"]["files_reused"] == 1
+    assert comparable(reused) == comparable(inc)
+    assert reuse_kb < 100 * 1024, reuse_kb
+
+    full = run_stats(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--no-cache"])
+    assert comparable(full) == comparable(inc)
+
+    append_ndjson(sink, [
+        event("2026-12-19T23:59:01.000000Z", "fw-edge-01", "syslog", template_id="tpl-tail"),
+        summary("2026-12-19T23:59:00Z", "fw-edge-01", "syslog"),
+    ])
+    appended = run_stats(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--incremental"])
+    full2 = run_stats(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--no-cache"])
+    assert appended["cache"]["files_appended"] == 1
+    assert comparable(appended) == comparable(full2)
+    assert _dir_size(cache_dir) < 8 * 1024 * 1024
+
+
+def test_truncated_file_and_tenant_isolation_with_compact_cache(tmp_path):
+    base = make_base(tmp_path)
+    seed_two_days(base)
+    TENANTS_PATH.write_text(json.dumps(default_tenants(), indent=2) + "\n")
+    run_stats(base, ["--since", "-7d", "--incremental"])
+    sink = base / "out" / "poc-sink" / "20261219.ndjson"
+    write_ndjson(sink, [
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-01", "syslog"),
+        event("2026-12-19T12:00:02.000000Z", "db-01", "syslog"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog"),
+        summary("2026-12-19T12:00:00Z", "db-01", "syslog"),
+    ])
+    inc = run_stats(base, ["--since", "-7d", "--incremental"])
+    full = run_stats(base, ["--since", "-7d", "--no-cache"])
+    assert comparable(inc) == comparable(full)
+    tenant = run_stats(base, ["--since", "-7d", "--tenant", "network-ops",
+                              "--tenants-file", str(TENANTS_PATH), "--incremental"])
+    tenant_full = run_stats(base, ["--since", "-7d", "--tenant", "network-ops",
+                                   "--tenants-file", str(TENANTS_PATH), "--no-cache"])
+    assert comparable(tenant) == comparable(tenant_full)
+    assert "db-01" not in tenant["breakdown"].get("host", {})
+    recomputed = run_stats(base, ["--since", "-7d", "--full-recompute"])
+    assert recomputed["cache"]["mode"] == "full"
+    assert comparable(recomputed) == comparable(full)
+
+
+def test_incomplete_sqlite_schema_does_not_double_count(tmp_path):
+    base = make_base(tmp_path)
+    write_ndjson(base / "out" / "poc-sink" / "20261219.ndjson", [
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-01", "syslog",
+              fg={"type": "traffic", "subtype": "forward"}),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog"),
+    ])
+    first = run_stats(base, ["--since", "-7d", "--incremental"])
+    cache_dir = base / "state" / "stats-cache"
+    target = next(cache_dir.glob("20261219*.sqlite"))
+    import sqlite3
+    conn = sqlite3.connect(target)
+    conn.execute("ALTER TABLE events DROP COLUMN fg")
+    conn.commit()
+    conn.close()
+    recovered = run_stats(base, ["--since", "-7d", "--incremental"])
+    full = run_stats(base, ["--since", "-7d", "--no-cache"])
+    assert comparable(recovered) == comparable(full)
+    assert recovered["events"]["forwarded"] == first["events"]["forwarded"] == 1
+    assert recovered["breakdown"]["host"].get("fw-edge-01") == 1
