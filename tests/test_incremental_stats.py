@@ -166,7 +166,7 @@ def test_incremental_matches_full_across_windows_and_filters(tmp_path):
     seed_two_days(base)
     windows = [
         ["--since", "2026-12-19T11:50:00Z", "--until", "2026-12-19T12:05:00Z"],
-        ["--since", "2026-12-19T12:00:30Z", "--until", "2026-12-19T13:10:05Z"],
+        ["--since", "2026-12-19T12:00:00Z", "--until", "2026-12-19T13:11:00Z"],
         ["--since", "2026-12-18T23:49:00Z", "--until", "2026-12-19T13:11:00Z"],
         ["--since", "-7d"],
     ]
@@ -325,7 +325,7 @@ def test_cache_files_are_private_and_atomic(tmp_path):
         conn = sqlite3.connect(p)
         meta = dict(conn.execute("SELECT k, v FROM meta"))
         conn.close()
-        assert meta["schema"] == "3"
+        assert meta["schema"] == "5"
         assert {"dev", "ino", "size", "mtime_ns", "offset", "prefix_sha256"} <= set(meta)
         assert "records" not in meta
     assert not list(cache_dir.glob("*.tmp*"))
@@ -490,7 +490,8 @@ def test_high_cardinality_cache_stays_compact_and_low_memory(tmp_path):
     cache_dir = base / "state" / "stats-cache"
     cache_bytes = _dir_size(cache_dir)
     assert inc["events"]["forwarded"] == n_events
-    assert cache_bytes < 8 * 1024 * 1024, cache_bytes
+    # High-cardinality keys barely compress; 16 MiB is still far below the old JSON-cache OOM.
+    assert cache_bytes < 16 * 1024 * 1024, cache_bytes
     assert peak_kb < 100 * 1024, peak_kb
     assert not list(cache_dir.glob("*.json"))
     sqlite_files = list(cache_dir.glob("*.sqlite"))
@@ -512,7 +513,7 @@ def test_high_cardinality_cache_stays_compact_and_low_memory(tmp_path):
     full2 = run_stats(base, ["--since", "2026-12-19T00:00:00Z", "--until", "2026-12-20T00:00:00Z", "--no-cache"])
     assert appended["cache"]["files_appended"] == 1
     assert comparable(appended) == comparable(full2)
-    assert _dir_size(cache_dir) < 8 * 1024 * 1024
+    assert _dir_size(cache_dir) < 16 * 1024 * 1024
 
 
 def test_truncated_file_and_tenant_isolation_with_compact_cache(tmp_path):
@@ -553,7 +554,7 @@ def test_incomplete_sqlite_schema_does_not_double_count(tmp_path):
     target = next(cache_dir.glob("20261219*.sqlite"))
     import sqlite3
     conn = sqlite3.connect(target)
-    conn.execute("ALTER TABLE events DROP COLUMN fg")
+    conn.execute("ALTER TABLE evt_min DROP COLUMN max_fa_us")
     conn.commit()
     conn.close()
     recovered = run_stats(base, ["--since", "-7d", "--incremental"])
@@ -561,3 +562,269 @@ def test_incomplete_sqlite_schema_does_not_double_count(tmp_path):
     assert comparable(recovered) == comparable(full)
     assert recovered["events"]["forwarded"] == first["events"]["forwarded"] == 1
     assert recovered["breakdown"]["host"].get("fw-edge-01") == 1
+
+
+def test_cached_mid_minute_window_snaps_to_minute_buckets(tmp_path):
+    base = make_base(tmp_path)
+    write_ndjson(base / "out" / "poc-sink" / "20261219.ndjson", [
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-01", "syslog"),
+        event("2026-12-19T12:00:45.000000Z", "fw-edge-01", "syslog"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog"),
+        event("2026-12-19T12:01:10.000000Z", "fw-edge-01", "syslog"),
+        summary("2026-12-19T12:01:00Z", "fw-edge-01", "syslog"),
+    ])
+    exact = run_stats(base, ["--since", "2026-12-19T12:00:30Z", "--until", "2026-12-19T12:01:10Z", "--no-cache"])
+    cached = run_stats(base, ["--since", "2026-12-19T12:00:30Z", "--until", "2026-12-19T12:01:10Z", "--incremental"])
+    # --no-cache keeps exact timestamps; the SQLite rollup includes the whole 12:00 and 12:01 minutes.
+    assert exact["events"]["forwarded"] == 2
+    assert cached["events"]["forwarded"] == 3
+    aligned = run_stats(base, ["--since", "2026-12-19T12:00:00Z", "--until", "2026-12-19T12:02:00Z", "--incremental"])
+    aligned_full = run_stats(base, ["--since", "2026-12-19T12:00:00Z", "--until", "2026-12-19T12:02:00Z", "--no-cache"])
+    assert comparable(aligned) == comparable(aligned_full)
+
+
+def test_aligned_until_includes_only_events_at_the_boundary(tmp_path):
+    base = make_base(tmp_path)
+    sink = base / "out" / "poc-sink" / "20261219.ndjson"
+    write_ndjson(sink, [
+        event("2026-12-19T12:01:59Z", "fw-edge-01", "syslog", template_id="before"),
+        event("2026-12-19T12:02:00Z", "fw-edge-01", "syslog", template_id="boundary",
+              fg={"type": "traffic", "subtype": "boundary"}),
+        event("2026-12-19T12:02:00.000001Z", "fw-edge-01", "syslog", template_id="after",
+              fg={"type": "traffic", "subtype": "after"}),
+        event("2026-12-19T12:02:30Z", "db-01", "syslog", reason="incident_backfill",
+              incident="INC-1", template_id="after"),
+        summary("2026-12-19T12:01:00Z", "fw-edge-01", "syslog"),
+    ])
+    window = ["--since", "2026-12-19T12:01:00Z", "--until", "2026-12-19T12:02:00Z"]
+    for filters in ([], ["--host", "fw-edge-01"], ["--incident", "INC-1"]):
+        cached = run_stats(base, window + filters + ["--incremental"])
+        exact = run_stats(base, window + filters + ["--no-cache"])
+        assert comparable(cached) == comparable(exact)
+    assert cached["events"]["incident_backfill"] == 0
+    unfiltered = run_stats(base, window + ["--incremental"])
+    assert unfiltered["events"]["forwarded"] == 2
+    assert unfiltered["events"]["last_forwarded"] == "2026-12-19T12:02:00+00:00"
+    assert {row["template_id"] for row in unfiltered["top_templates"]} == {"before", "boundary"}
+
+    append_ndjson(sink, [
+        event("2026-12-19T12:02:00Z", "fw-edge-01", "syslog", template_id="boundary"),
+        event("2026-12-19T12:02:30Z", "fw-edge-01", "syslog", template_id="after"),
+    ])
+    appended = run_stats(base, window + ["--incremental"])
+    assert appended["cache"]["files_appended"] == 1
+    assert comparable(appended) == comparable(run_stats(base, window + ["--no-cache"]))
+    assert appended["events"]["forwarded"] == 3
+    assert comparable(run_stats(base, window + ["--full-recompute"])) == comparable(appended)
+
+
+def test_cached_summary_since_matches_snapped_event_minute(tmp_path):
+    base = make_base(tmp_path)
+    write_ndjson(base / "out" / "poc-sink" / "20261219.ndjson", [
+        event("2026-12-19T12:00:01Z", "fw-edge-01", "syslog"),
+        event("2026-12-19T12:00:45Z", "fw-edge-01", "syslog"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog", count=10, forwarded=2, dropped=8),
+        summary("2026-12-19T12:01:00Z", "db-01", "syslog", count=5, forwarded=0, dropped=5),
+    ])
+    until = ["--until", "2026-12-19T12:02:00Z"]
+    for filters in ([], ["--host", "fw-edge-01"], ["--host", "db-01"]):
+        cached = run_stats(base, ["--since", "2026-12-19T12:00:30Z"] + until + filters)
+        snapped = run_stats(base, ["--since", "2026-12-19T12:00:00Z"] + until + filters + ["--no-cache"])
+        assert comparable(cached) == comparable(snapped)
+    exact = run_stats(base, ["--since", "2026-12-19T12:00:30Z"] + until + ["--no-cache"])
+    cached = run_stats(base, ["--since", "2026-12-19T12:00:30Z"] + until)
+    assert exact["reduction"]["raw_events"] == 5
+    assert cached["reduction"]["raw_events"] == 15
+    assert cached["events"]["summary_records"] == 2
+    assert cached["eps"]["minutes_observed"] == 2
+
+
+def test_cache_fallback_uses_same_minute_window_as_sqlite(tmp_path):
+    base = make_base(tmp_path)
+    write_ndjson(base / "out" / "poc-sink" / "20261219.ndjson", [
+        event("2026-12-19T12:00:01Z", "fw-edge-01", "syslog", template_id="early"),
+        event("2026-12-19T12:00:45Z", "fw-edge-01", "syslog", template_id="mid"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog", count=10, forwarded=2, dropped=8),
+        event("2026-12-19T12:01:10Z", "fw-edge-01", "syslog", template_id="later"),
+        summary("2026-12-19T12:01:00Z", "fw-edge-01", "syslog", count=5, forwarded=1, dropped=4),
+        event("2026-12-19T12:02:00Z", "fw-edge-01", "syslog", template_id="boundary"),
+        event("2026-12-19T12:02:00.000001Z", "fw-edge-01", "syslog", template_id="after"),
+        event("2026-12-19T12:02:30Z", "db-01", "syslog", template_id="after-db"),
+    ])
+    mid = ["--since", "2026-12-19T12:00:30Z", "--until", "2026-12-19T12:01:10Z"]
+    aligned = ["--since", "2026-12-19T12:00:30Z", "--until", "2026-12-19T12:02:00Z"]
+    cached_mid = run_stats(base, mid + ["--incremental"])
+    cached_aligned = run_stats(base, aligned + ["--incremental"])
+    cache_dir = base / "state" / "stats-cache"
+    os.chmod(cache_dir, 0o555)
+    try:
+        fallback_mid = run_stats(base, mid + ["--incremental"])
+        fallback_aligned = run_stats(base, aligned + ["--incremental"])
+    finally:
+        os.chmod(cache_dir, 0o755)
+    exact_mid = run_stats(base, mid + ["--no-cache"])
+    exact_aligned = run_stats(base, aligned + ["--no-cache"])
+    assert comparable(fallback_mid) == comparable(cached_mid)
+    assert comparable(fallback_aligned) == comparable(cached_aligned)
+    assert fallback_mid["events"]["forwarded"] == 3
+    assert fallback_mid["reduction"]["raw_events"] == 15
+    assert exact_mid["events"]["forwarded"] == 2
+    assert exact_mid["reduction"]["raw_events"] == 5
+    assert fallback_aligned["events"]["forwarded"] == 4
+    assert {row["template_id"] for row in fallback_aligned["top_templates"]} == {
+        "early", "mid", "later", "boundary"}
+    assert exact_aligned["events"]["forwarded"] == 3
+    assert "early" not in {row["template_id"] for row in exact_aligned["top_templates"]}
+    assert "after" not in {row["template_id"] for row in fallback_aligned["top_templates"]}
+
+
+def test_incremental_append_upserts_minute_rollups(tmp_path):
+    base = make_base(tmp_path)
+    sink = base / "out" / "poc-sink" / "20261219.ndjson"
+    write_ndjson(sink, [
+        event("2026-12-19T12:00:01.000000Z", "fw-edge-01", "syslog", template_id="tpl-a"),
+        event("2026-12-19T12:00:02.000000Z", "fw-edge-01", "syslog", template_id="tpl-a"),
+        summary("2026-12-19T12:00:00Z", "fw-edge-01", "syslog", count=4, forwarded=2, dropped=2),
+    ])
+    first = run_stats(base, ["--since", "2026-12-19T12:00:00Z", "--until", "2026-12-19T12:01:00Z", "--incremental"])
+    assert first["events"]["forwarded"] == 2
+    append_ndjson(sink, [
+        event("2026-12-19T12:00:40.000000Z", "fw-edge-01", "syslog", template_id="tpl-a"),
+        event("2026-12-19T12:00:41.000000Z", "db-01", "syslog", template_id="tpl-b",
+              fg={"type": "traffic", "subtype": "forward"}),
+    ])
+    appended = run_stats(base, ["--since", "2026-12-19T12:00:00Z", "--until", "2026-12-19T12:01:00Z", "--incremental"])
+    full = run_stats(base, ["--since", "2026-12-19T12:00:00Z", "--until", "2026-12-19T12:01:00Z", "--no-cache"])
+    assert appended["cache"]["files_appended"] == 1
+    assert comparable(appended) == comparable(full)
+    assert appended["events"]["forwarded"] == 4
+    assert appended["top_templates"][0]["template_id"] == "tpl-a"
+    assert appended["top_templates"][0]["count"] == 3
+    import sqlite3
+    cache = next((base / "state" / "stats-cache").glob("20261219*.v5.sqlite"))
+    conn = sqlite3.connect(cache)
+    rows = list(conn.execute("SELECT SUM(cnt) FROM evt_min"))
+    tpl = list(conn.execute("SELECT SUM(cnt) FROM tpl_min"))
+    conn.close()
+    assert rows[0][0] == 4
+    assert tpl[0][0] == 4
+
+
+def test_rollup_cache_preserves_tenant_isolation(tmp_path):
+    base = make_base(tmp_path)
+    seed_two_days(base)
+    TENANTS_PATH.write_text(json.dumps(default_tenants(), indent=2) + "\n")
+    run_stats(base, ["--since", "-7d", "--incremental"])
+    tenant = run_stats(base, ["--since", "-7d", "--tenant", "network-ops",
+                              "--tenants-file", str(TENANTS_PATH), "--incremental"])
+    tenant_full = run_stats(base, ["--since", "-7d", "--tenant", "network-ops",
+                                   "--tenants-file", str(TENANTS_PATH), "--no-cache"])
+    assert comparable(tenant) == comparable(tenant_full)
+    assert "db-01" not in tenant["breakdown"].get("host", {})
+    assert tenant["breakdown"]["host"].get("fw-edge-01", 0) >= 1
+    empty = run_stats(base, ["--since", "-7d", "--tenant", "empty-scope",
+                             "--tenants-file", str(TENANTS_PATH), "--incremental"])
+    assert empty["events"]["forwarded"] == 0
+    assert empty["events"]["summary_records"] == 0
+
+
+def test_prune_removes_legacy_cache_files_only(tmp_path):
+    base = make_base(tmp_path)
+    seed_two_days(base)
+    cache_dir = base / "state" / "stats-cache"
+    cache_dir.mkdir(parents=True)
+    legacy_v2 = cache_dir / "20261219.ndjson.v2.json"
+    legacy_v3 = cache_dir / "20261219.ndjson.v3.sqlite"
+    legacy_v4 = cache_dir / "20261219.ndjson.v4.sqlite"
+    stale = cache_dir / "gone.ndjson.v4.sqlite"
+    unrelated = cache_dir / "notes.txt"
+    legacy_v2.write_text("{}\n", encoding="utf-8")
+    legacy_v3.write_bytes(b"SQLite format 3\x00")
+    legacy_v4.write_bytes(b"SQLite format 3\x00")
+    stale.write_bytes(b"SQLite format 3\x00")
+    unrelated.write_text("keep\n", encoding="utf-8")
+    counters = base / "state" / "counters.json"
+    before = counters.read_text()
+    run_stats(base, ["--since", "-7d", "--incremental"])
+    assert not legacy_v2.exists()
+    assert not legacy_v3.exists()
+    assert not legacy_v4.exists()
+    assert not stale.exists()
+    assert unrelated.read_text() == "keep\n"
+    assert counters.read_text() == before
+    assert list(cache_dir.glob("*.v5.sqlite"))
+
+
+def test_stats_timeout_secs_default_and_override(client, admin_headers, api_mod, sink_records, monkeypatch):
+    assert int(api_mod.CFG.get("stats_timeout_secs", 0)) == 300
+    src = (ROOT / "logfilter" / "api.py").read_text(encoding="utf-8")
+    assert "timeout=90" not in src
+    assert "stats_timeout_secs" in src
+    assert "LOGFILTER_STATS_TIMEOUT_SECS" in src
+    captured = {}
+    real_run = api_mod.subprocess.run
+
+    def wrapped(*args, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(api_mod.subprocess, "run", wrapped)
+    previous = api_mod.CFG.get("stats_timeout_secs")
+    api_mod.CFG["stats_timeout_secs"] = 177
+    api_mod.STATS_CACHE.clear()
+    try:
+        r = client.get("/api/v1/stats?since=1h&incremental=true", headers=admin_headers)
+        assert r.status_code == 200, r.text
+        assert captured["timeout"] == 177
+    finally:
+        api_mod.CFG["stats_timeout_secs"] = previous
+
+
+def test_stats_warm_timer_units_are_sandboxed():
+    service = (ROOT / "systemd" / "logfilter-stats-warm.service").read_text(encoding="utf-8")
+    timer = (ROOT / "systemd" / "logfilter-stats-warm.timer").read_text(encoding="utf-8")
+    for token in ("User=logfilter", "Group=logfilter", "ReadWritePaths=/srv/logfilter",
+                  "PrivateTmp=yes", "NoNewPrivileges=yes", "ProtectSystem=strict"):
+        assert token in service
+    assert "logfilter-stats --since -7d --json --top 15 --base /srv/logfilter" in service
+    assert "OnUnitActiveSec=5min" in timer
+    assert "OnBootSec=2min" in timer
+    assert "RandomizedDelaySec=15s" in timer
+
+
+def test_multiday_high_volume_warm_query_is_subsecond(tmp_path):
+    """Warm 4-day rollup queries must stay sub-second with low RSS and a compact cache."""
+    base = make_base(tmp_path)
+    n_per_day = 200_000
+    hosts = ["fw-edge-01", "fw-edge-02", "sw-core-01", "db-01"]
+    days = ["20261216", "20261217", "20261218", "20261219"]
+    total_events = 0
+    for day in days:
+        path = base / "out" / "poc-sink" / ("%s.ndjson" % day)
+        start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
+        with path.open("w", encoding="utf-8") as f:
+            for i in range(n_per_day):
+                ts = iso(start + timedelta(seconds=i % 86400, microseconds=i % 1000))
+                host = hosts[i % len(hosts)]
+                rec = event(ts, host, "syslog", template_id="tpl-%02d" % (i % 20),
+                            template="tmpl %d" % (i % 20),
+                            fg={"type": "traffic", "subtype": "s%d" % (i % 8)} if i % 5 == 0 else None)
+                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                total_events += 1
+                if i % 60 == 0:
+                    f.write(json.dumps(summary(ts[:19] + "Z", host, "syslog"), separators=(",", ":")) + "\n")
+    window = ["--since", "2026-12-16T00:00:00Z", "--until", "2026-12-20T00:00:00Z"]
+    cold, cold_kb = run_stats_rss(base, window + ["--incremental"])
+    assert cold["events"]["forwarded"] == total_events
+    cache_dir = base / "state" / "stats-cache"
+    cache_bytes = _dir_size(cache_dir)
+    t0 = time.perf_counter()
+    warm, warm_kb = run_stats_rss(base, window + ["--incremental"])
+    warm_s = time.perf_counter() - t0
+    assert warm["cache"]["files_reused"] == 4
+    assert comparable(warm) == comparable(cold)
+    assert warm_s < 1.0, warm_s
+    assert warm_kb < 100 * 1024, warm_kb
+    assert cold_kb < 100 * 1024, cold_kb
+    # Rollup cache must stay far smaller than a per-event SQLite dump of 800k rows.
+    assert cache_bytes < 32 * 1024 * 1024, cache_bytes

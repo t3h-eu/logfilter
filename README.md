@@ -10,6 +10,7 @@
 - **Multi-Tenant Scopes:** Server-side host and source filtering via `tenants.json` (non-empty dimensions combine with AND; empty restricted scopes fail closed) using trusted reverse-proxy identity headers (`X-Remote-User` plus a required proxy key), Bearer tokens (SHA-256 hashed), or trusted client IPs.
 - **On-Demand Raw Archive Backfill:** Optional REST API (`/api/v1/incidents/{id}/backfill`) that reads historical raw logs (plain or `.xz`) from a central archive server over a restricted SSH forced command (`logfilter-export`) with preview guardrails, rate limiting, and audit logging.
 - **Zero-Dependency Core:** `scorer.py`, `indexer.py`, and all CLI/maintenance scripts (`logfilter-stats`, `logfilter-handoff`, `logfilter-json-intake`, `logfilter-prune`, `logfilter-export`) use only the Python standard library. Only `api.py` requires FastAPI/Uvicorn/Pydantic.
+- **Incremental SQLite Stats Cache:** `logfilter-stats` stores per-file 1-minute rollups in `$LOGFILTER_BASE/state/stats-cache/*.v5.sqlite` so warm 7d/30d Overview queries stay sub-second. On systemd hosts, `logfilter-stats-warm.timer` refreshes that cache every 5 minutes.
 
 ## Architecture
 
@@ -116,7 +117,7 @@ logfilter-stats --since -24h --tenant network-ops --json
 logfilter-stats --since -1h --full-recompute --json
 ```
 
-By default `logfilter-stats` reuses a compact per-file SQLite cache in `$LOGFILTER_BASE/state/stats-cache/` and only re-parses new, appended, or replaced sink files. Use `--full-recompute` to rescan every selected file and refresh the cache, or `--no-cache` to skip the cache entirely. The dashboard Overview refresh is incremental by default and offers **Plný přepočet** for a full recompute.
+By default `logfilter-stats` reuses a compact per-file SQLite cache in `$LOGFILTER_BASE/state/stats-cache/` (`*.v5.sqlite` 1-minute rollups) and only re-parses new, appended, or replaced sink files. Cached queries snap mid-minute `since`/`until` event bounds to whole 60 s minutes and use the snapped lower bound for summaries; an aligned `until` includes events exactly at that instant. `--no-cache` still uses exact timestamps. Use `--full-recompute` to rescan every selected file and refresh the cache, or `--no-cache` to skip the cache entirely. The dashboard Overview refresh is incremental by default and offers **Plný přepočet** for a full recompute. `/api/v1/stats` waits up to `stats_timeout_secs` (default 300 s) for the subprocess. On systemd hosts, enable `logfilter-stats-warm.timer` so the 7 d cache is refreshed every 5 minutes outside the API cgroup.
 
 ## License
 

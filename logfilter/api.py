@@ -40,6 +40,7 @@ CFG = {"listen": "0.0.0.0", "port": 8443, "base": "/srv/logfilter",
        "open_read_from": ["127.0.0.1", "::1"],
        "ui_dir": _DEFAULT_UI if os.path.isdir(_DEFAULT_UI) else "/opt/logfilter/ui",
        "stats_cache_secs": 15, "stats_cache_max": 64, "stats_req_per_min": 30,
+       "stats_timeout_secs": 300,
        "events_scan_bytes": 32 * 1024 * 1024,
        "regex_timeout_secs": 0.05, "backfill_job_timeout_secs": 600,
        "tenants_file": "/etc/logfilter/tenants.json",
@@ -49,7 +50,8 @@ CFG = {"listen": "0.0.0.0", "port": 8443, "base": "/srv/logfilter",
        "archive_dir": "/var/log/remote",
        "status_units": ["vector", "logfilter-scorer", "logfilter-api", "rsyslog",
                         "logfilter-handoff.timer", "logfilter-index.timer",
-                        "logfilter-prune.timer", "logfilter-json-intake.timer"]}
+                        "logfilter-prune.timer", "logfilter-json-intake.timer",
+                        "logfilter-stats-warm.timer"]}
 _API_CFG_PATH = os.environ.get("LOGFILTER_API_CONFIG", "/etc/logfilter/api.json")
 if os.path.exists(_API_CFG_PATH):
     with open(_API_CFG_PATH) as _f:
@@ -69,6 +71,7 @@ for _env, _key, _cast in [
     ("LOGFILTER_ARCHIVE_SSH_KEY", "archive_ssh_key", str),
     ("LOGFILTER_ARCHIVE_KNOWN_HOSTS", "archive_known_hosts", str),
     ("LOGFILTER_ARCHIVE_DIR", "archive_dir", str),
+    ("LOGFILTER_STATS_TIMEOUT_SECS", "stats_timeout_secs", int),
 ]:
     if _env in os.environ:
         CFG[_key] = _cast(os.environ[_env])
@@ -632,7 +635,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._:@*-]{1,128}$")
 EVENT_REASONS = {"critical", "anomaly", "allowlist", "summary", "incident_backfill"}
 STATUS_UNITS = CFG.get("status_units", ["vector", "logfilter-scorer", "logfilter-api", "rsyslog",
                 "logfilter-handoff.timer", "logfilter-index.timer", "logfilter-prune.timer",
-                "logfilter-json-intake.timer"])
+                "logfilter-json-intake.timer", "logfilter-stats-warm.timer"])
 _TEN = {"mtime": None, "data": None}
 TENANTS_DEFAULT = {"trusted_proxies": [], "user_headers": ["X-Remote-User"], "admin_tenant": "admin",
                    "proxy_key_sha256": None,
@@ -899,7 +902,8 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
                 data = hit[1]
     if data is None:
         try:
-            p = subprocess.run(args, capture_output=True, text=True, timeout=90, check=True)
+            timeout = max(1, int(CFG.get("stats_timeout_secs", 300)))
+            p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=True)
             data = json.loads(p.stdout)
         except (subprocess.SubprocessError, ValueError, OSError) as e:
             raise HTTPException(502, "logfilter-stats failed: %s" % type(e).__name__)

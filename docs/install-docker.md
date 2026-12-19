@@ -52,6 +52,7 @@ View CLI statistics inside the container:
 ```bash
 docker compose exec api logfilter-stats --since -15m
 docker compose exec api logfilter-stats --since -15m --full-recompute
+docker compose exec api logfilter-stats --since -7d --json --top 15
 ```
 
 ## 3. Production Hardening in Docker
