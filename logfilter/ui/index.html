@@ -550,7 +550,15 @@ document.addEventListener("mouseout",function(e){
 });
 document.addEventListener("focusin",function(e){var cell=tplFromNode(e.target);if(cell)showTplTip(cell)});
 document.addEventListener("focusout",function(e){var cell=tplFromNode(e.target);if(cell&&tplTipEl===cell)hideTplTip()});
-document.addEventListener("keydown",function(e){if(e.key==="Escape")hideTplTip()});
+document.addEventListener("keydown",function(e){
+  if(e.key==="Escape"){hideTplTip();return}
+  var cell=tplFromNode(e.target),tip=$("#tpl-tip");
+  if(!cell||tplTipEl!==cell||!tip||tip.scrollHeight<=tip.clientHeight)return;
+  if(e.key==="ArrowDown")tip.scrollTop+=24;else if(e.key==="ArrowUp")tip.scrollTop-=24;
+  else if(e.key==="PageDown")tip.scrollTop+=tip.clientHeight;else if(e.key==="PageUp")tip.scrollTop-=tip.clientHeight;
+  else if(e.key==="Home")tip.scrollTop=0;else if(e.key==="End")tip.scrollTop=tip.scrollHeight;else return;
+  e.preventDefault();
+});
 $("#tpl-tip").addEventListener("mouseleave",function(){if(document.activeElement!==tplTipEl)hideTplTip()});
 window.addEventListener("scroll",function(e){if(e.target!==$("#tpl-tip"))hideTplTip()},true);
 window.addEventListener("resize",hideTplTip);
