@@ -57,3 +57,11 @@ def test_template_tooltip_stays_reachable_and_scrollable():
     assert "var top=r.bottom-1" in html
     assert "Math.max(pad,r.top-th+1)" in html
     assert 'if(e.target!==$("#tpl-tip"))hideTplTip()' in html
+
+
+def test_tooltip_tracks_hover_and_focus():
+    html = _html()
+    assert "tplTipEl=null,tplHoverEl=null" in html
+    assert "tplHoverEl||(arguments.length?focus:tplFromNode(document.activeElement))" in html
+    assert 'if(tplFromNode(e.target))syncTplTip(tplFromNode(e.relatedTarget))' in html
+    assert 'tplHoverEl=tplFromNode(e.relatedTarget);syncTplTip()' in html
