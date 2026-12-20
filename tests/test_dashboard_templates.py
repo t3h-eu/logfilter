@@ -50,3 +50,10 @@ def test_template_tooltip_css_keeps_long_names_readable():
     assert "max-height:min(40vh,280px)" in html
     assert "overflow:auto" in html
     assert "word-break:break-word" in html
+
+
+def test_template_tooltip_stays_reachable_and_scrollable():
+    html = _html()
+    assert "var top=r.bottom-1" in html
+    assert "Math.max(pad,r.top-th+1)" in html
+    assert 'if(e.target!==$("#tpl-tip"))hideTplTip()' in html
