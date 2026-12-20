@@ -30,7 +30,7 @@ main{padding:16px 18px;max-width:1500px;margin:0 auto}
 .card .v{font-size:26px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums}
 .card .s{color:var(--mut);font-size:12px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:14px}
-.box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow:auto}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow:auto;min-width:0}
 .box h2{font-size:13px;margin:0 0 8px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
@@ -44,10 +44,20 @@ td.bar{width:34%}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.mut{color:var(--mut)}
 .filters{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center}
 .ev{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(320px,1fr);gap:14px}
+#t-events{table-layout:fixed}
+#t-events th:nth-child(1),#t-events td:nth-child(1){width:13.5em}
+#t-events th:nth-child(3),#t-events td:nth-child(3){width:4.2em}
+#t-events th:nth-child(4),#t-events td:nth-child(4){width:7.4em}
+#t-events th:nth-child(5),#t-events td:nth-child(5){width:22%}
 @media(max-width:1000px){.ev{grid-template-columns:1fr}}
 #evrows td:first-child{white-space:nowrap}
 #evrows tr{cursor:pointer}#evrows tr:hover,#evrows tr.sel{background:var(--panel2)}
 td.msg{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mut)}
+#t-templates{table-layout:fixed}
+#t-templates th:nth-child(2),#t-templates td.n{width:5.2em}
+#t-templates td.tpl,#evrows td.tpl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:0}
+td.tpl:focus-visible{outline:1px solid var(--acc);outline-offset:-1px}
+.tpltip{position:fixed;z-index:30;max-width:min(560px,calc(100vw - 24px));max-height:min(40vh,280px);overflow:auto;padding:8px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.35);font-size:12px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
 pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace}
 #detail{max-height:70vh;overflow:auto}
 #err{display:none;margin:10px 18px 0;padding:8px 12px;border:1px solid var(--bad);border-radius:8px;color:var(--bad)}
@@ -145,7 +155,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.4 ui-monospac
     <span class="mut" id="evinfo"></span>
   </div>
   <div class="ev">
-    <div class="box"><table><thead><tr><th>Čas</th><th>Host</th><th>Sev.</th><th>Důvod</th><th>Šablona</th><th>Zpráva</th></tr></thead><tbody id="evrows"></tbody></table></div>
+    <div class="box"><table id="t-events"><thead><tr><th>Čas</th><th>Host</th><th>Sev.</th><th>Důvod</th><th>Šablona</th><th>Zpráva</th></tr></thead><tbody id="evrows"></tbody></table></div>
     <div class="box"><h2>Detail záznamu</h2><div id="detail"><pre class="mut">Vyberte řádek.</pre></div></div>
   </div>
 </section>
@@ -171,6 +181,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.4 ui-monospac
   <a href="https://github.com/t3h-eu/logfilter" target="_blank" rel="noopener noreferrer">GitHub t3h-eu/logfilter</a>
   <a href="https://github.com/t3h-eu/logfilter/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GNU GPLv3 (GPL-3.0-or-later)</a>
 </footer>
+<div id="tpl-tip" class="tpltip hide" role="tooltip"></div>
 <script>
 (function(){
 "use strict";
@@ -198,11 +209,34 @@ function api(path){
 }
 function kpi(parent,k,v,s){var c=el("div","card");c.appendChild(el("div","k",k));c.appendChild(el("div","v",v));if(s)c.appendChild(el("div","s",s));parent.appendChild(c)}
 function clear(n){while(n.firstChild)n.removeChild(n.firstChild)}
-function ranking(tbl,rows,head){
-  clear(tbl);var max=1,i;for(i=0;i<rows.length;i++)if(rows[i][1]>max)max=rows[i][1];
+var tplTipEl=null;
+function hideTplTip(){
+  var tip=$("#tpl-tip");if(!tip)return;
+  tip.classList.add("hide");tip.textContent="";
+  if(tplTipEl){tplTipEl.removeAttribute("aria-describedby");tplTipEl=null}
+}
+function showTplTip(cell){
+  var text=cell&&cell.textContent||"",tip=$("#tpl-tip");
+  if(!text||!tip){hideTplTip();return}
+  if(tplTipEl&&tplTipEl!==cell)tplTipEl.removeAttribute("aria-describedby");
+  tip.textContent=text;tip.classList.remove("hide");
+  cell.setAttribute("aria-describedby","tpl-tip");tplTipEl=cell;
+  var r=cell.getBoundingClientRect(),tw=tip.offsetWidth,th=tip.offsetHeight,pad=8;
+  var left=Math.min(Math.max(pad,r.left),Math.max(pad,window.innerWidth-tw-pad));
+  var top=r.bottom+6;if(top+th>window.innerHeight-pad)top=Math.max(pad,r.top-th-6);
+  tip.style.left=left+"px";tip.style.top=top+"px";
+}
+function tplCell(text){
+  var v=text==null?"":String(text),td=el("td","tpl",v);
+  if(v)td.tabIndex=0;
+  return td;
+}
+function tplFromNode(n){return n&&n.closest?n.closest("td.tpl"):null}
+function ranking(tbl,rows,head,clip){
+  clear(tbl);hideTplTip();var max=1,i;for(i=0;i<rows.length;i++)if(rows[i][1]>max)max=rows[i][1];
   var tr=el("tr");tr.appendChild(el("th",null,head));tr.appendChild(el("th","n","počet"));tr.appendChild(el("th"));tbl.appendChild(tr);
   rows.forEach(function(r){
-    var row=el("tr");row.appendChild(el("td",null,r[0]));row.appendChild(el("td","n",nf(r[1])));
+    var row=el("tr");row.appendChild(clip?tplCell(r[0]):el("td",null,r[0]));row.appendChild(el("td","n",nf(r[1])));
     var td=el("td","bar"),b=el("div","b");b.style.width=Math.max(1,Math.round(100*r[1]/max))+"%";td.appendChild(b);row.appendChild(td);tbl.appendChild(row);
   });
   if(!rows.length){var e=el("tr");e.appendChild(el("td","mut","žádná data"));tbl.appendChild(e)}
@@ -223,7 +257,7 @@ function renderStats(d){
   kpi(k,"Okna: rozběh / normální",nf(w.warmup)+" / "+nf(w.normal),"60 s okna, EWMA z-score");
   kpi(k,"Anomální okna",nf(w.anomaly),null);
   var lf=e.last_forwarded||e.last_event;kpi(k,"Poslední propuštění",lf?("před "+ago(lf)):"–",when(lf));
-  ranking($("#t-templates"),(d.top_templates||[]).map(function(t){return [t.template,t.count]}),"šablona");
+  ranking($("#t-templates"),(d.top_templates||[]).map(function(t){return [t.template,t.count]}),"šablona",true);
   var b=d.breakdown||{};
   ranking($("#t-host"),top(b.host),"host");ranking($("#t-reason"),top(b.reason),"důvod");
   ranking($("#t-severity"),top(b.severity),"závažnost");ranking($("#t-source"),top(b.source),"zdroj");
@@ -233,12 +267,12 @@ function renderStats(d){
 }
 var evData=[];
 function renderEvents(d){
-  evData=d.events||[];var tb=$("#evrows");clear(tb);
+  evData=d.events||[];var tb=$("#evrows");clear(tb);hideTplTip();
   evData.forEach(function(x,i){
     var tr=el("tr");tr.dataset.i=i;
     tr.appendChild(el("td",null,when(x.ts)));tr.appendChild(el("td",null,x.host||"–"));tr.appendChild(el("td",null,x.severity||"–"));
     var td=el("td"),tg=el("span","tag t-"+(x.reason||"x"),x.reason||"–");td.appendChild(tg);tr.appendChild(td);
-    tr.appendChild(el("td",null,x.template||""));tr.appendChild(el("td","msg",x.message||""));
+    tr.appendChild(tplCell(x.template||""));tr.appendChild(el("td","msg",x.message||""));
     tb.appendChild(tr);
   });
   $("#evinfo").textContent=nf(evData.length)+" záznamů (nejnovější první), prohledáno "+bytes(d.scanned_bytes||0)+(d.truncated?" · dosažen limit prohledávání":"");
@@ -506,6 +540,18 @@ $("#win").addEventListener("change",load);$("#auto").addEventListener("change",f
 $("#f-go").addEventListener("click",load);["f-host","f-q"].forEach(function(i){$("#"+i).addEventListener("keydown",function(e){if(e.key==="Enter")load()})});
 ["f-reason","f-limit"].forEach(function(i){$("#"+i).addEventListener("change",load)});
 $("#evrows").addEventListener("click",function(e){var tr=e.target.closest("tr");if(tr&&tr.dataset.i!==undefined)pick(+tr.dataset.i)});
+document.addEventListener("mouseover",function(e){var cell=tplFromNode(e.target);if(cell&&cell.textContent)showTplTip(cell)});
+document.addEventListener("mouseout",function(e){
+  var cell=tplFromNode(e.target);if(!cell||tplTipEl!==cell)return;
+  var to=e.relatedTarget;if(to&&(cell.contains(to)||($("#tpl-tip")&&$("#tpl-tip").contains(to))))return;
+  if(document.activeElement!==cell)hideTplTip();
+});
+document.addEventListener("focusin",function(e){var cell=tplFromNode(e.target);if(cell)showTplTip(cell)});
+document.addEventListener("focusout",function(e){var cell=tplFromNode(e.target);if(cell&&tplTipEl===cell)hideTplTip()});
+document.addEventListener("keydown",function(e){if(e.key==="Escape")hideTplTip()});
+$("#tpl-tip").addEventListener("mouseleave",function(){if(document.activeElement!==tplTipEl)hideTplTip()});
+window.addEventListener("scroll",hideTplTip,true);
+window.addEventListener("resize",hideTplTip);
 $("#token").addEventListener("change",function(){if(this.value)sessionStorage.setItem("lf_token",this.value);else sessionStorage.removeItem("lf_token");load()});
 function theme(t){document.documentElement.setAttribute("data-theme",t);localStorage.setItem("lf_theme",t)}
 $("#theme").addEventListener("click",function(){theme(document.documentElement.getAttribute("data-theme")==="dark"?"light":"dark")});

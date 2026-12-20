@@ -1,0 +1,52 @@
+"""Dashboard UI: long template names truncate with a full-name tooltip."""
+from pathlib import Path
+
+from tests.conftest import ROOT
+
+
+UI = ROOT / "logfilter" / "ui" / "index.html"
+
+
+def _html():
+    return UI.read_text(encoding="utf-8")
+
+
+def test_ui_html_truncates_template_names_with_tooltip():
+    html = _html()
+    assert 'id="t-templates"' in html
+    assert 'id="t-events"' in html
+    assert 'id="tpl-tip"' in html
+    assert 'role="tooltip"' in html
+    assert "#t-templates{table-layout:fixed}" in html
+    assert "#t-events{table-layout:fixed}" in html
+    assert "text-overflow:ellipsis" in html
+    assert "white-space:nowrap" in html
+    assert "overflow-wrap:anywhere" in html
+    assert "function tplCell(" in html
+    assert "td.tabIndex=0" in html
+    assert 'ranking($("#t-templates")' in html
+    assert ',"šablona",true)' in html
+    assert "tr.appendChild(tplCell(x.template||\"\"))" in html
+    assert "showTplTip" in html
+    assert 'addEventListener("focusin"' in html
+    assert 'addEventListener("mouseover"' in html
+    assert "aria-describedby" in html
+
+
+def test_dashboard_serves_template_truncation(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    body = r.text
+    assert 'id="tpl-tip"' in body
+    assert "text-overflow:ellipsis" in body
+    assert "function tplCell(" in body
+    assert ',"šablona",true)' in body
+
+
+def test_template_tooltip_css_keeps_long_names_readable():
+    html = Path(UI).read_text(encoding="utf-8")
+    assert ".tpltip{" in html
+    assert "max-width:min(560px,calc(100vw - 24px))" in html
+    assert "max-height:min(40vh,280px)" in html
+    assert "overflow:auto" in html
+    assert "word-break:break-word" in html
