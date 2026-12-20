@@ -119,6 +119,23 @@ logfilter-stats --since -1h --full-recompute --json
 
 By default `logfilter-stats` reuses a compact per-file SQLite cache in `$LOGFILTER_BASE/state/stats-cache/` (`*.v5.sqlite` 1-minute rollups) and only re-parses new, appended, or replaced sink files. Cached queries snap mid-minute `since`/`until` event bounds to whole 60 s minutes and use the snapped lower bound for summaries; an aligned `until` includes events exactly at that instant. `--no-cache` still uses exact timestamps. Use `--full-recompute` to rescan every selected file and refresh the cache, or `--no-cache` to skip the cache entirely. The dashboard Overview refresh is incremental by default and offers **Plný přepočet** for a full recompute. `/api/v1/stats` waits up to `stats_timeout_secs` (default 300 s) for the subprocess. On systemd hosts, enable `logfilter-stats-warm.timer` so the 7 d cache is refreshed every 5 minutes outside the API cgroup.
 
+## Releasing
+
+Official releases are published by the [`release`](.github/workflows/release.yml) workflow when a semver tag such as `v0.1.0` is pushed.
+
+1. Set the same version in [`pyproject.toml`](pyproject.toml) (`project.version`) and [`logfilter/__init__.py`](logfilter/__init__.py) (`__version__`).
+2. Merge the version bump to `main`.
+3. Create and push an annotated tag:
+
+```bash
+git checkout main
+git pull origin main
+git tag -a v0.1.0 -m "v0.1.0"
+git push origin v0.1.0
+```
+
+The workflow checks that the tag (without the leading `v`) matches `project.version`, runs `pytest`, builds `logfilter-<version>.tar.gz`, a Python wheel, and `SHA256SUMS`, then publishes a GitHub Release with generated notes. Use **Actions → release → Run workflow** for a dry-run build that does not publish a release.
+
 ## License
 
 Copyright (C) 2026 t3h-eu contributors.
