@@ -45,6 +45,8 @@ td.bar{width:34%}
 .filters{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center}
 .ev{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(320px,1fr);gap:14px}
 #t-events{table-layout:fixed}
+#t-events td:nth-child(2){overflow-wrap:anywhere}
+#t-events td:nth-child(4) .tag{max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}
 #t-events th:nth-child(1),#t-events td:nth-child(1){width:13.5em}
 #t-events th:nth-child(3),#t-events td:nth-child(3){width:4.2em}
 #t-events th:nth-child(4),#t-events td:nth-child(4){width:7.4em}
