@@ -45,12 +45,15 @@ td.bar{width:34%}
 .filters{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center}
 .ev{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(320px,1fr);gap:14px}
 #t-events{table-layout:fixed}
-#t-events td:nth-child(2){overflow-wrap:anywhere}
-#t-events td:nth-child(4) .tag{max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}
 #t-events th:nth-child(1),#t-events td:nth-child(1){width:13.5em}
-#t-events th:nth-child(3),#t-events td:nth-child(3){width:4.2em}
-#t-events th:nth-child(4),#t-events td:nth-child(4){width:7.4em}
+#t-events th:nth-child(2),#t-events td:nth-child(2){width:22%}
+#t-events th:nth-child(3),#t-events td:nth-child(3){width:5.8em}
+#t-events th:nth-child(4),#t-events td:nth-child(4){width:11.2em}
 #t-events th:nth-child(5),#t-events td:nth-child(5){width:22%}
+#t-events td:nth-child(2),#t-events td:nth-child(3),#t-events td:nth-child(4){overflow:hidden}
+#t-events td:nth-child(2),#t-events td:nth-child(4){overflow-wrap:anywhere;word-break:break-word;white-space:normal}
+#t-events td:nth-child(3){white-space:nowrap}
+#t-events td:nth-child(4) .tag{display:inline-block;max-width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
 @media(max-width:1000px){.ev{grid-template-columns:1fr}}
 #evrows td:first-child{white-space:nowrap}
 #evrows tr{cursor:pointer}#evrows tr:hover,#evrows tr.sel{background:var(--panel2)}

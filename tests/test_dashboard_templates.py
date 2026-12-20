@@ -65,3 +65,15 @@ def test_tooltip_tracks_hover_and_focus():
     assert "tplHoverEl||(arguments.length?focus:tplFromNode(document.activeElement))" in html
     assert 'if(tplFromNode(e.target))syncTplTip(tplFromNode(e.relatedTarget))' in html
     assert 'tplHoverEl=tplFromNode(e.relatedTarget);syncTplTip()' in html
+
+
+def test_events_table_wraps_host_and_reason_inside_cells():
+    html = _html()
+    assert "#t-events{table-layout:fixed}" in html
+    assert "#t-events th:nth-child(2),#t-events td:nth-child(2){width:22%}" in html
+    assert "#t-events th:nth-child(3),#t-events td:nth-child(3){width:5.8em}" in html
+    assert "#t-events th:nth-child(4),#t-events td:nth-child(4){width:11.2em}" in html
+    assert "#t-events td:nth-child(2),#t-events td:nth-child(3),#t-events td:nth-child(4){overflow:hidden}" in html
+    assert "#t-events td:nth-child(2),#t-events td:nth-child(4){overflow-wrap:anywhere;word-break:break-word;white-space:normal}" in html
+    assert "#t-events td:nth-child(4) .tag{display:inline-block;max-width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere;word-break:break-word}" in html
+    assert "#t-templates td.tpl,#evrows td.tpl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:0}" in html
