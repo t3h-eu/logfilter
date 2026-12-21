@@ -158,9 +158,11 @@ def client(api_mod):
     api_mod._TEN["data"] = None
     api_mod.RATE.clear()
     api_mod.STATS_RATE.clear()
+    api_mod.STATS_RECOMPUTE_RATE.clear()
     api_mod.STATS_CACHE.clear()
     api_mod.JOBS.clear()
     api_mod.CFG["stats_req_per_min"] = 30
+    api_mod.CFG["stats_recompute_per_min"] = 2
     api_mod.CFG["tls_cert"] = ""
     api_mod.CFG["tls_key"] = ""
     return TestClient(api_mod.app)

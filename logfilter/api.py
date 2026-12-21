@@ -40,6 +40,7 @@ CFG = {"listen": "0.0.0.0", "port": 8443, "base": "/srv/logfilter",
        "open_read_from": ["127.0.0.1", "::1"],
        "ui_dir": _DEFAULT_UI if os.path.isdir(_DEFAULT_UI) else "/opt/logfilter/ui",
        "stats_cache_secs": 15, "stats_cache_max": 64, "stats_req_per_min": 30,
+       "stats_recompute_per_min": 2,
        "stats_timeout_secs": 300,
        "events_scan_bytes": 32 * 1024 * 1024,
        "regex_timeout_secs": 0.05, "backfill_job_timeout_secs": 600,
@@ -97,6 +98,8 @@ JOBQ = queue.Queue()
 LOCK = threading.Lock()
 RATE = collections.defaultdict(collections.deque)
 STATS_RATE = collections.defaultdict(collections.deque)
+STATS_RECOMPUTE_RATE = collections.deque()
+STATS_RECOMPUTE_LOCK = threading.Lock()
 syslog.openlog("logfilter-api", 0, syslog.LOG_LOCAL4)
 
 
@@ -869,6 +872,9 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
     if rec not in ("", "full", "incremental"):
         raise HTTPException(422, "recompute must be full or incremental")
     full = (not incremental) or rec == "full"
+    if full and (not v["all"] or v.get("via") == "open"):
+        audit(event="stats_recompute_denied", user=v.get("user"), tenant=v.get("tenant"), via=v.get("via"))
+        raise HTTPException(403, "full recompute requires admin privileges")
     scope = effective_scope(v, tenant)
     hl, sl = split_names(hosts), split_names(source)
     args = [os.environ.get("LOGFILTER_STATS_BIN") or ("/usr/local/bin/logfilter-stats" if os.path.exists("/usr/local/bin/logfilter-stats") else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "logfilter-stats")), "--since", STATS_WINDOWS[since], "--json", "--top", "15", "--base", CFG["base"]]
@@ -893,32 +899,49 @@ def stats(since: str = "1h", tenant: str = Query("", max_length=64), hosts: str 
         if len(dq) >= limit:
             raise HTTPException(429, "rate limit %d stats requests/min" % limit)
         dq.append(now)
-    data = None
-    if not full:
-        with STATS_LOCK:
-            hit = STATS_CACHE.get(key)
-            if hit and now - hit[0] < CFG["stats_cache_secs"]:
+    recompute_acquired = False
+    if full:
+        if not STATS_RECOMPUTE_LOCK.acquire(blocking=False):
+            raise HTTPException(429, "full stats recompute already in progress")
+        recompute_acquired = True
+    try:
+        if full:
+            with LOCK:
+                while STATS_RECOMPUTE_RATE and STATS_RECOMPUTE_RATE[0] < now - 60:
+                    STATS_RECOMPUTE_RATE.popleft()
+                rlimit = max(1, int(CFG.get("stats_recompute_per_min", 2)))
+                if len(STATS_RECOMPUTE_RATE) >= rlimit:
+                    raise HTTPException(429, "rate limit %d full stats recomputes/min" % rlimit)
+                STATS_RECOMPUTE_RATE.append(now)
+        data = None
+        if not full:
+            with STATS_LOCK:
+                hit = STATS_CACHE.get(key)
+                if hit and now - hit[0] < CFG["stats_cache_secs"]:
+                    STATS_CACHE.move_to_end(key)
+                    data = hit[1]
+        if data is None:
+            try:
+                timeout = max(1, int(CFG.get("stats_timeout_secs", 300)))
+                p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=True)
+                data = json.loads(p.stdout)
+            except (subprocess.SubprocessError, ValueError, OSError) as e:
+                raise HTTPException(502, "logfilter-stats failed: %s" % type(e).__name__)
+            with STATS_LOCK:
+                STATS_CACHE[key] = (time.time(), data)
                 STATS_CACHE.move_to_end(key)
-                data = hit[1]
-    if data is None:
-        try:
-            timeout = max(1, int(CFG.get("stats_timeout_secs", 300)))
-            p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=True)
-            data = json.loads(p.stdout)
-        except (subprocess.SubprocessError, ValueError, OSError) as e:
-            raise HTTPException(502, "logfilter-stats failed: %s" % type(e).__name__)
-        with STATS_LOCK:
-            STATS_CACHE[key] = (time.time(), data)
-            STATS_CACHE.move_to_end(key)
-            if full:
-                inc_key = json.dumps([("--incremental" if x == "--full-recompute" else x) for x in args])
-                STATS_CACHE.pop(inc_key, None)
-            max_entries = int(CFG.get("stats_cache_max", STATS_CACHE_MAX))
-            while len(STATS_CACHE) > max_entries:
-                STATS_CACHE.popitem(last=False)
-            stale = [k for k, (t, _d) in STATS_CACHE.items() if time.time() - t > 300]
-            for k in stale:
-                STATS_CACHE.pop(k, None)
+                if full:
+                    inc_key = json.dumps([("--incremental" if x == "--full-recompute" else x) for x in args])
+                    STATS_CACHE.pop(inc_key, None)
+                max_entries = int(CFG.get("stats_cache_max", STATS_CACHE_MAX))
+                while len(STATS_CACHE) > max_entries:
+                    STATS_CACHE.popitem(last=False)
+                stale = [k for k, (t, _d) in STATS_CACHE.items() if time.time() - t > 300]
+                for k in stale:
+                    STATS_CACHE.pop(k, None)
+    finally:
+        if recompute_acquired:
+            STATS_RECOMPUTE_LOCK.release()
     data = dict(data)
     if not v["all"]:
         for k in ("sink", "counters_total", "cache"):
