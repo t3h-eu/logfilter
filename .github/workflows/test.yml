@@ -17,11 +17,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install runtime dependencies from hashed lockfile
-        run: |
-          python -m pip install --upgrade pip
-          pip install --require-hashes -r requirements.lock
-      - name: Install test dependencies
-        run: pip install pytest httpx pyyaml
+        run: pip install --require-hashes -r requirements.lock
+      - name: Install test and build dependencies from hashed lockfile
+        run: pip install --require-hashes -r requirements-dev.lock
       - name: Compile Python sources
         run: |
           python -m py_compile logfilter/api.py logfilter/scorer.py logfilter/indexer.py
