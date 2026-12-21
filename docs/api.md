@@ -21,7 +21,7 @@
 - `GET /api/v1/stats?since=1h[&tenant=...][&source=...][&incremental=true|false][&recompute=full]`
   - `since`: `15m`, `1h`, `6h`, `24h`, or `7d`.
   - Returns EPS metrics (`current`, `avg`, `min`, `p95`, `max`), reduction ratios, window counts, top templates, and breakdowns by host, reason, severity, and source.
-  - Incremental sink parsing is enabled by default (`incremental=true`). Pass `incremental=false` or `recompute=full` to rescan every selected file and refresh the on-disk SQLite cache.
+  - Incremental sink parsing is enabled by default (`incremental=true`). Authenticated admins (`all: true`, not `open_read_from`) may pass `incremental=false` or `recompute=full` to rescan every selected file and refresh the on-disk SQLite cache (restricted to single-flight execution and `stats_recompute_per_min`, default `2`/min; non-admin or `open_read_from` callers receive `403`).
   - The `logfilter-stats` subprocess timeout is `stats_timeout_secs` (default 300 s, `LOGFILTER_STATS_TIMEOUT_SECS`).
   - Cached queries use 1-minute rollup tables. If `since`/`until` fall mid-minute, event counts snap to whole minutes, matching the 60 s EPS windows; summaries use the same snapped lower bound. An aligned `until` includes events exactly at that instant.
   - Admin responses include lightweight `cache` metadata (`mode`, `files_reused`, `files_parsed`, `files_appended`). Restricted tenants do not receive `cache` or `sink`.
